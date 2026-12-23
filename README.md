@@ -37,7 +37,7 @@
 ### 2. 本地安装到 Paseo
 
 ```bash
-git clone https://github.com/XMY953538104/Paseo-eao.git
+git clone https://github.com/MixHans/Paseo-eao.git
 cd Paseo-eao
 npm install
 paseo plugin install .
