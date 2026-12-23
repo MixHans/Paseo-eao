@@ -1,0 +1,5 @@
+{
+  "id": "archive-cleaner",
+  "name": "拓展功能",
+  "requirements": { "paseo": ">=0.22.3" }
+}
