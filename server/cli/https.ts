@@ -2,7 +2,7 @@ import { assertActive } from "../lifecycle";
 import { URL } from "node:url";
 import * as http from "node:http";
 import * as https from "node:https";
-import * as tls from "node:tls";
+import type { ConnectionOptions } from "node:tls";
 import type { Duplex } from "node:stream";
 
 interface RequestOptions {
@@ -15,8 +15,28 @@ interface RequestOptions {
 
 const MAX_BODY = 1024 * 1024;
 
-export function httpsRequestViaProxy(
+// Only fixed, credential-free messages from this helper may reach the UI.
+export class HttpsRequestError extends Error {
+  constructor(message: string, readonly retryable = false) { super(message); }
+}
+
+export async function httpsRequestViaProxy(url: string, options: RequestOptions) {
+  // A proxy can accept CONNECT and then stall or reset during TLS negotiation.
+  // Reserve time for one fresh tunnel on GET only. Never replay OAuth POST.
+  if (!options.proxyUrl || options.form != null) return requestOnce(url, options);
+  const deadline = Date.now() + options.timeoutMs;
+  try {
+    return await requestOnce(url, options, options.timeoutMs / 2);
+  } catch (err) {
+    const remaining = deadline - Date.now();
+    if (!(err instanceof HttpsRequestError) || !err.retryable || options.signal.aborted || remaining <= 0) throw err;
+    return requestOnce(url, { ...options, timeoutMs: remaining });
+  }
+}
+
+function requestOnce(
   url: string, { proxyUrl, headers, form, signal, timeoutMs }: RequestOptions,
+  handshakeMs?: number,
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     assertActive(signal);
@@ -28,33 +48,52 @@ export function httpsRequestViaProxy(
 
     let connectReq: http.ClientRequest | undefined;
     let tunnel: Duplex | undefined;
-    let tlsSocket: tls.TLSSocket | undefined;
     let request: http.ClientRequest | undefined;
     let response: http.IncomingMessage | undefined;
     let done = false;
+    let connected = false;
+    const handshakeTimer = handshakeMs == null ? undefined :
+      setTimeout(() => finish("代理连接或 TLS 握手超时。", undefined, true), handshakeMs);
     const timer = setTimeout(() => finish("HTTPS 请求超时。"), timeoutMs);
     const abort = () => finish("请求已取消。");
-    const fail = () => finish("HTTPS 连接或响应异常。");
+    const fail = (err?: NodeJS.ErrnoException) => {
+      const reset = err?.code === "ECONNRESET" || err?.code === "ETIMEDOUT";
+      if (proxy && !connected && reset) finish("代理连接或 TLS 握手中断。", undefined, true);
+      else finish("HTTPS 连接或响应异常。");
+    };
     signal.addEventListener("abort", abort, { once: true });
 
-    function finish(error?: string, body?: Buffer) {
+    function finish(error?: string, body?: Buffer, retryable = false) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearTimeout(handshakeTimer);
       signal.removeEventListener("abort", abort);
+      const status = response?.statusCode;
+      const tlsSocket = request?.socket;
       response?.destroy();
       request?.destroy();
       tlsSocket?.destroy();
       tunnel?.destroy();
       connectReq?.destroy();
-      if (error || !body || !response?.statusCode) reject(new Error(error ?? "响应异常。"));
-      else resolve({ status: response.statusCode, body: body.toString("utf8") });
+      if (error || !body || !status) reject(new HttpsRequestError(error ?? "响应异常。", retryable));
+      else resolve({ status, body: body.toString("utf8") });
     }
 
     function send() {
       if (done) return;
       try {
+        // With agent:false Node creates a one-shot HTTPS agent. Give TLS the
+        // raw CONNECT socket directly: this agent ignores createConnection.
+        const transport: ConnectionOptions = {
+          ...(tunnel ? { socket: tunnel } : {}),
+          servername: target.hostname,
+          ALPNProtocols: ["http/1.1"],
+          rejectUnauthorized: true,
+        };
         request = https.request(target, {
+          ...transport,
+          agent: false as const,
           method: form == null ? "GET" : "POST",
           headers: {
             ...headers,
@@ -64,15 +103,13 @@ export function httpsRequestViaProxy(
             }),
             Connection: "close",
           },
-          rejectUnauthorized: true,
-          ...(tlsSocket ? { createConnection: () => tlsSocket! } : { agent: false as const }),
         }, res => {
           if (done) { res.destroy(); return; }
           response = res;
           const chunks: Buffer[] = [];
           let bytes = 0;
           res.once("error", fail);
-          res.once("aborted", fail);
+          res.once("aborted", () => fail());
           res.on("data", (chunk: Buffer) => {
             bytes += chunk.length;
             if (bytes > MAX_BODY) finish("HTTPS 响应过大。");
@@ -81,7 +118,12 @@ export function httpsRequestViaProxy(
           // The HTTP parser handles framing. Decode UTF-8 once, across chunk boundaries.
           res.once("end", () => res.complete ? finish(undefined, Buffer.concat(chunks)) : fail());
         });
+        request.once("socket", socket => socket.once("secureConnect", () => {
+          connected = true;
+          clearTimeout(handshakeTimer);
+        }));
         request.once("error", fail);
+        request.once("close", () => { if (!response?.complete) fail(); });
         request.end(form);
       } catch { fail(); }
     }
@@ -100,16 +142,15 @@ export function httpsRequestViaProxy(
         headers: { Host: destination, ...(credentials ? { "Proxy-Authorization": "Basic " + credentials } : {}) },
       });
       connectReq.once("error", fail);
+      connectReq.once("close", () => { if (!tunnel) fail(); });
       connectReq.once("connect", (res, socket, head) => {
         if (done) { socket.destroy(); return; }
+        // Node detaches the socket and closes the CONNECT request here.
+        connectReq = undefined;
         tunnel = socket;
         socket.once("error", fail);
         if (res.statusCode !== 200 || head.length) return finish("代理拒绝建立安全连接。");
-        try {
-          tlsSocket = tls.connect({ socket, servername: target.hostname, rejectUnauthorized: true });
-          tlsSocket.once("error", fail);
-          tlsSocket.once("secureConnect", send);
-        } catch { fail(); }
+        send();
       });
       connectReq.end();
     } catch { fail(); }

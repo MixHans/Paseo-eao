@@ -4,6 +4,24 @@ import { z } from "zod";
 const workspace = z.object({ hostId: z.string().min(1), workspaceId: z.string().min(1) });
 const success = z.object({ ok: z.literal(true) });
 
+// Only for comparing the sidebar snapshot with the daemon's directory.
+// Never send this key to the file manager or use it as a filesystem path.
+function windowsDirectoryKey(value: string) {
+  const path = value.replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\/(?=[a-z]:\/)/i, "");
+  if (!/^(?:[a-z]:\/|\/\/[^./?][^/]*\/[^/])/i.test(path)) return;
+  return path.toLowerCase().replace(/\/+/g, "/").replace(/\/$/, "");
+}
+
+export function sameWorkspaceDirectory(current: string, expected: string, allowWindows = true) {
+  if (!current || !expected) return false;
+  if (current === expected) return true;
+  if (!allowWindows) return false;
+  const key = windowsDirectoryKey(current);
+  return key !== undefined && key === windowsDirectoryKey(expected);
+}
+
 export const openWorkspaceFolder = defineRpc({
   name: "open-workspace-folder",
   // An older launcher must reject a validation-only request, never open a window.

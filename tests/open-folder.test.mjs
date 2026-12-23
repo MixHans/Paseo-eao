@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename } from "node:path";
+import { basename, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import * as sidebar from "../shared/sidebar.ts";
 
 // Run the plugin modules with isolated IPC, SDK and process dependencies.
 // No running app, daemon or real file manager is used by these tests.
@@ -85,10 +86,61 @@ const context = (patch = {}) => ({
     workspaces: { ref: id => ({ refresh: async () => ({ id, workspaceDirectory: directory, ...patch }) }) },
   },
 });
-function windows(spawn) {
-  return server({ "./host-client": host, "node:child_process": { spawn } },
+function windows(spawn, deps = {}) {
+  return server({ "./host-client": host, "../shared/sidebar": sidebar, "node:child_process": { spawn }, ...deps },
     {}, { platform: "win32", env: {} }).showWorkspaceFolder;
 }
+
+const example = "E:\\Example Repo";
+test("Windows aliases match across sidebar and SDK without folding POSIX or changing worktrees", () => {
+  for (const alias of ["e:/example REPO/", "E:\\\\Example Repo\\", "\\\\?\\E:\\Example Repo"]) {
+    assert.equal(sidebar.sameWorkspaceDirectory(example, alias), true);
+  }
+  assert.ok(sidebar.sameWorkspaceDirectory("\\\\?\\UNC\\server\\Share\\目录", "//SERVER/share/目录/"));
+  assert.ok(sidebar.sameWorkspaceDirectory("e:\\", "E:/"));
+  for (const other of ["e:", "E:Example Repo", "D:\\Example Repo", example + "  ", example + "\\feature"]) {
+    assert.equal(sidebar.sameWorkspaceDirectory(example, other), false);
+  }
+  assert.equal(sidebar.sameWorkspaceDirectory("/home/Repo", "/home/repo"), false);
+  assert.equal(sidebar.sameWorkspaceDirectory("//host/Repo", "//host/repo", false), false);
+});
+
+test("validateWorkspaceId round-trip sends only the real directory to Electron", async () => {
+  const folder = directory;
+  const expectedDirectory = process.platform === "win32" ? folder.replaceAll("\\", "/").toLowerCase() + "/" : folder;
+  const request = { hostId: "host", validateWorkspaceId: "test", expectedDirectory };
+  const show = windows(unexpected);
+  const opened = [];
+  const api = browser({ invoke: async () => ({ serverId: "host" }), editor: {
+    listTargets: async () => [{ kind: "file-manager", id: "explorer" }],
+    openTarget: async options => { opened.push(options); },
+  } });
+  const route = await api.openInFileManager("host", async () => {
+    const response = await show(sidebar.openWorkspaceFolder.input.parse(request), context({
+      workspaceDirectory: folder, projectRootPath: "E:\\different-project", workspaceKind: "worktree",
+    }));
+    return sidebar.openWorkspaceFolder.output.parse(JSON.parse(JSON.stringify(response))).verifiedDirectory;
+  }, unexpected);
+  assert.equal(route, "desktop");
+  assert.deepEqual(opened, [{ editorId: "explorer", workspacePath: realpathSync(folder) }]);
+});
+
+test("Windows normalization still rejects distinct case-sensitive directories and stale paths", async () => {
+  let originalId = 45n;
+  const show = windows(unexpected, { "node:path": { ...win32, win32 }, "node:fs/promises": {
+    async realpath(path) { assert.equal(path, example); return example; },
+    async stat(path) {
+      return { isDirectory: () => true, dev: 1n, ino: path === example ? 45n : originalId };
+    },
+  } });
+  const validate = { hostId: "host", validateWorkspaceId: "test", expectedDirectory: "e:/example repo/" };
+  const workspace = context({ workspaceDirectory: example });
+  assert.deepEqual(await show(validate, workspace), { ok: true, verifiedDirectory: example });
+  originalId++;
+  await assert.rejects(show(validate, workspace), /目录已改变/);
+  await assert.rejects(show({ ...validate, expectedDirectory: "E:\\elsewhere" }, workspace),
+    error => error.message.includes(example) && error.message.includes("E:\\elsewhere"));
+});
 
 test("desktop verification returns a real directory without launching and rejects stale paths", async () => {
   const show = windows(unexpected);
@@ -135,6 +187,7 @@ test("Explorer spawn errors and immediate process failures reach the menu", asyn
       });
       return child;
     });
-    await assert.rejects(show(input, context()), event === "error" ? /ENOENT/ : /启动失败/);
+    await assert.rejects(show(input, context()), error =>
+      error.message.includes(directory) && error.message.includes(event === "error" ? "ENOENT" : "启动失败"));
   }
 });

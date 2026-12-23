@@ -6,8 +6,8 @@
 
 清单 ID 为 `archive-cleaner`，名称为“拓展功能”，`requirements.paseo` 为 `>=0.22.3`。运行端与 daemon 均需满足下限。项目以 Node 24 开发和测试，锁定 `@getpaseo/client` 与 `@getpaseo/plugin` 0.22.3。类型检查采用 strict、ESNext 模块、Bundler 解析、React JSX 和 noEmit。没有宿主补丁或新增运行时依赖。
 
-- `index.client.tsx` 注册五项贡献，向拓展页注入当前安装实例的布局解析函数，订阅子代理事件，退出时释放订阅、重试计时器与贡献。客户端使用 React Native、插件公开 UI、TanStack Query 和公开客户端 API。浏览器全局对象和桌面桥封装在 `client/web.ts`。
-- `index.server.ts` 注册主机设置、工作区 RPC、导入、清理策略、删除、CLI 和工作流。服务端独占文件、子进程、凭据与网络。两个入口通过 `shared/` 中的 Zod 契约交换数据，禁止跨端引用。
+- `index.client.tsx` 注册六项贡献，向拓展页注入当前安装实例的布局解析函数，订阅子代理事件，退出时释放订阅、重试计时器与贡献。客户端使用 React Native、插件公开 UI、TanStack Query 和公开客户端 API。浏览器全局对象和桌面桥封装在 `client/web.ts`。
+- `index.server.ts` 注册主机设置、工作区 RPC、导入、清理策略、删除、CLI、工作流和隐藏子任务订阅。服务端独占文件、子进程、凭据与网络。两个入口通过 `shared/` 中的 Zod 契约交换数据，禁止跨端引用。
 - `server/lifecycle.ts` 以 AbortController 管理任务和定时器，直接持有子进程句柄。进程退出或关闭后解除取消监听。取消时先发送 TERM，500ms 后只对仍在运行的受管子进程尝试强制结束。卸载时移除钩子、停止调度、关闭连接池、取消 CLI 会话和浏览器，清理函数幂等，各生命周期并行收尾，每个生命周期等待上限 1500ms。已交给用户的文件管理器窗口由用户管理。
 - `server/host-client.ts` 比对当前上下文的 self.serverId 和调用方预期值。通过 `PASEO_CLI` 或 PATH 上的 paseo 读取指定主目录的 daemon status JSON，要求可达且 serverId 一致，取 ownerEndpoint 或 listen。状态探测限 8 秒，建连限 6 秒。端点缓存 60 秒并合并并发探测。按 serverId、端点和能力组合管理 Lean 连接，合并在途建连，连接成功及取用时核对身份。历史、导入等完整性查询开启 projectless_workspaces。连接空闲 45 秒回收，断线或身份、端点变化时淘汰。所有路径在运行时解析。
 
@@ -15,7 +15,7 @@
 
 ### 2.1 RPC 索引
 
-共 24 个 RPC 和 1 个事件订阅。下表是索引，按第 9 节 D23–D31 定义双向字段，对照第 10 节相应共享模块校验。写入方与服务端须一起部署，缺少安全上下文的请求可能被拒绝。所有时间戳以宿主字段为准，展示用短 ID 不参与写入。
+共 24 个 RPC 和 2 个事件订阅。下表是索引，按第 9 节 D23–D31 定义双向字段，对照第 10 节相应共享模块校验。写入方与服务端须一起部署，缺少安全上下文的请求可能被拒绝。所有时间戳以宿主字段为准，展示用短 ID 不参与写入。
 
 |契约|RPC|输入、输出与限制|
 |---|---|---|
@@ -41,6 +41,8 @@
 |cli|get-cli-usage|可选 refresh、target。返回 fetchedAt、rows 与可选 error。fetchedAt 与每行 primaryPct 均允许 null|
 
 `subagent-created` 订阅使用空输入，事件包含 hostId、workspaceId、agentId、parentAgentId、parentServerId 和 title。主机 ID 需要与当前安装实例一致。
+
+`hidden-subagents-changed` 按主机和父会话订阅，事件为当前全部匹配子项的八字段摘要列表。与 `subagent-created` 共用创建通知源，各自过滤，不共用设置或状态。
 
 ### 2.2 存储
 
@@ -88,6 +90,14 @@
 `workflow.ts` 的单项归档以主机、目标、工作区、父主机与父 ID、按完整 ID 排序的关联子树及 D33 列出的活动字段生成关系戳。宿主可能按父 Agent ID 级联，因此不能丢弃父主机不同的同 ID 风险。提交前重算，关系戳变化或缺少运行授权返回 needsReconfirm 和最新 relation。扫描先保留父子关系标记。批量归档实际执行只允许非后台、非内部、未归档、closed 或 idle、没有活动和父子关系的目标。归档请求的发送前时间预算为 20 秒。逐项复核归属和活动，调用 ref.archive() 后核实回执的归档时间，禁止 force。无法确认时停止。
 
 创建钩子在发布前核对最新快照、开关、生命周期和父主机。客户端复查安装主机、工作区和父标签，已有子标签则去重，否则以 background 意图打开。尝试中和成功记录分开，容量各 500，暂时失败最多额外重试 3 次，间隔 500ms。卸载清除重试。
+
+### 3.4 隐藏子任务的被动订阅
+
+1. `registerHiddenSubagents(server, life)` 使用 `server.handle(hiddenSubagentsChanged, async (input, ctx) => …)`。先检查取消，等 `ctx.paseo.hosts.list()` 返回后再检查一次。若 hostId 与 self.serverId 不同则结束订阅，不查 Agent、不推送。匹配才登记观察者并立即读一次快照。异步处理器须返回清理函数以保持订阅。
+2. 每轮通过 `ctx.paseo.agents.list` 读取，filter 为 `{includeBackground:true,includeArchived:false}`，page 为 `{limit:200,cursor}`，首轮 cursor 为 undefined。传取消信号，单页超时 8000ms。遍历 entries 中的 agent，hasMore 为真时使用 nextCursor。游标缺失或重复、任一页失败都丢弃本轮，保留上一次完整摘要并等待新事件。0.22.3 单次读可能仍返回，取消后不得续页或推送。
+3. 仅保留 `background === true && !archivedAt && !internal` 且标签 `paseo.parent-agent-id` 严格等于输入 agentId 的项。`paseo.parent-server-id` 只允许缺省或严格等于已验证主机，空串也不匹配。按完整 ID 去重，按 createdAt 的时间值升序、同刻按 ID 的 localeCompare 排序。按 D28 投影，排除更新时间、权限内容和元数据。首次发送完整列表（可为空），随后与本订阅上次成功推送的 JSON.stringify(items) 比较，不同才 `await ctx.push({items})`。
+4. 在插件注册时按 D22 绑定七个异步观察钩子。仅后台事件可触发所属父会话的刷新。已知子 ID 即使在关闭或归档时丢失父标签也触发原父项重读。每个订阅重置一个 150ms 尾沿定时器。若到期时仍有读取或推送在途，合并为一次后续读取，丢弃尚未发布的过时快照。没有事件时不设周期任务，无 CLI 或额外客户端请求。
+5. 通过主 Lifecycle 的 track 和 later 管理工作。ctx.signal 中止、退订和推送失败均取消该观察者的请求与定时器，解除监听并移出集合。生命周期中止时还要移除全部钩子、清空观察者。客户端只用 `useSubscription`，按 `[host.id,workspaceId,agentId]` 的 JSON 键重建。空数组、订阅关闭或报错返回 null。跨端 Modal 只在点击 EyeOff 后挂载，列表和交互见功能清单第 5.2 节。整个功能不注册 `agent.open.before`，不写提示词。
 
 ## 4. 侧栏工程实现
 
@@ -181,7 +191,7 @@ moveProjects(stored, online, {visible,key,anchor,after})
 
 ### 6.3 代理与隔离窗口
 
-`cli/https.ts` 的 httpsRequestViaProxy 服务于 Codex 额度 GET 和 OAuth POST，允许直连 HTTPS 或经 HTTP(S) 代理 CONNECT 后在隧道内建立验证证书的 TLS。由 Node HTTP 解析器处理响应分块，按字节限 1 MiB，收齐再解码 UTF-8。请求超时、取消和卸载都销毁相关请求、响应、隧道和 TLS socket。
+`cli/https.ts` 的 httpsRequestViaProxy 服务于 Codex 额度 GET 和 OAuth POST。按 `cli/runtime.ts` 合并后的提供方环境，先取 HTTPS_PROXY，再取 HTTP_PROXY。未配置时直连 HTTPS，配置后仅经 HTTP(S) 代理 CONNECT。一次性 HTTPS Agent 在原始隧道套接字上进行 TLS 握手，见 D38。由 Node HTTP 解析器处理响应分块，按字节限 1 MiB，收齐再解码 UTF-8。请求超时、取消和卸载都销毁相关请求、响应、隧道和 TLS socket。
 
 `clean-browser.ts` 在 Windows 主机查找受支持的 Chromium 或 Edge，检查可执行文件，拒绝不支持加载扩展的浏览器。使用显式 proxyUrl 或 Codex 环境的 HTTPS_PROXY、HTTP_PROXY。窗口代理支持 HTTP、HTTPS 和带端口的 SOCKS5，标准 HTTP、HTTPS 端口分别为 80、443。拒绝用户名密码、路径、查询和片段，TCP 探测限 1500ms，失败禁止直连。空网址打开 about:blank，其他仅允许 HTTP(S)。
 
@@ -199,12 +209,12 @@ Codex 使用当前目录 auth.json 中的账户凭据请求额度，限 8 秒。
 
 ```powershell
 npm.cmd run typecheck
-npm.cmd test
+node --test tests/*.test.mjs
 npm.cmd run test:browser -- "<PASEO_WEB_BUNDLE>"
 ```
 
-- Node 测试按 `tests/*.test.mjs` 独立发现。覆盖 24 个 RPC 的输入输出与事件、布局和批次、侧栏排序与交互、文件管理器、原生拖拽模拟、CLI 安全与工作流。高风险行为只使用临时目录、内存网络、替身进程和模拟宿主。
-- `tests/sidebar-browser.mjs` 只读取本地 Web 包的模块定义，隔离加载 React 和 RN Web 等渲染依赖，阻断页面网络。独立汇总样式、额度、拓展页和侧栏场景。检查主机切换与导入停批、输入清空、重置确认、非法归档时间禁选、未知删除结果停批、标签重开跳过、风险重确认、菜单、拖拽、设置冲突、错误回滚与浅深主题等。
+- Node 测试按 `tests/*.test.mjs` 独立发现。覆盖 24 个 RPC 和两个订阅的契约、布局和批次、侧栏排序与交互、文件管理器、原生拖拽模拟、CLI 安全与工作流。高风险操作只用隔离样本。`cli-security.test.mjs` 另以回环 TCP 代理、测试专用证书及真实 TLS 验证隧道、断连、重试、响应收尾和禁止直连。`open-folder.test.mjs` 校验 Windows 等价路径、目录身份与原生路径传参，真实目录只读。`hidden-subagents.test.mjs` 用模拟时钟和 SDK 覆盖七个钩子、竞态、清理、文案与打开标签。
+- `tests/sidebar-browser.mjs` 只读取本地 Web 包的模块定义，隔离加载 React 和 RN Web 等渲染依赖，阻断页面网络。独立汇总样式、额度、拓展页和侧栏场景。检查隐藏任务订阅换主机退订、标签聚焦、目录别名与桥错误原文、主机切换与导入停批、输入清空、重置确认、非法归档时间禁选、未知删除结果停批、标签重开跳过、风险重确认、菜单、拖拽、设置冲突、错误回滚与浅深主题等。
 - 模拟平台分支不能代替 iOS、Android 真机验证。真实桌面桥、CLI 安装与授权、代理出口、跨设备联动和定时任务上线验收需另行安排。测试不要求修改宿主、重启 daemon、重载插件或操作真实历史。
 
 ## 9. 从空目录实现 1.1.0
@@ -225,14 +235,15 @@ tsconfig 取 target ES2020、module ESNext、moduleResolution Bundler、lib 仅 
   index.client.tsx
   index.server.ts
 
-shared (5)
+shared (6)
   shared/archive.ts
   shared/cli.ts
+  shared/hidden-subagents.ts
   shared/import.ts
   shared/sidebar.ts
   shared/workflow.ts
 
-server (19)
+server (20)
   server/agent-history.ts
   server/archive-delete.ts
   server/atomic-json.ts
@@ -247,13 +258,14 @@ server (19)
   server/cli/update.ts
   server/cli/usage.ts
   server/deleted-handles.ts
+  server/hidden-subagents.ts
   server/host-client.ts
   server/import.ts
   server/lifecycle.ts
   server/open-workspace-folder.ts
   server/workflow.ts
 
-client (24)
+client (25)
   client/agent-archive-pill.tsx
   client/archive-screen.tsx
   client/batch.ts
@@ -261,6 +273,7 @@ client (24)
   client/cli-task.ts
   client/cli-update-view.tsx
   client/extensions-screen.tsx
+  client/hidden-subagents-pill.tsx
   client/import-screen.tsx
   client/project-pinned-sidebar-view.tsx
   client/query-keys.ts
@@ -282,14 +295,15 @@ client (24)
 
 ### D22　装配与事件生命周期
 
-- 客户端默认导出 `contribute(client: PluginClientContext)`。按功能清单第 1 节顺序依次调用五个 add 方法，每个入参为 `{id,title,Component}`。ExtensionsItem 取 currentScreen、openScreen，SidebarRow 传 icon、active、onPress。仅 screen 的 Component 包装并注入 `resolveLayout = id => client.workspaceLayout(id)`。最后调用 `client.subscribe(subagentCreated, {}, callback)`。卸载先置 disposed，清 pending 定时器、pending 与 opened，然后退订、倒序移除贡献。
+- 客户端默认导出 `contribute(client: PluginClientContext)`。按功能清单第 1 节顺序依次调用六个 add 方法，每个入参为 `{id,title,Component}`。ExtensionsItem 取 currentScreen、openScreen，SidebarRow 传 icon、active、onPress。仅 screen 的 Component 包装并注入 `resolveLayout = id => client.workspaceLayout(id)`。最后调用 `client.subscribe(subagentCreated, {}, callback)`。卸载先置 disposed，清 pending 定时器、pending 与 opened，然后退订、倒序移除贡献。
 - 服务端默认导出 `register(server: PluginServerContext)`。主生命周期持有 registerSettings(sidebarHostSettings)、openWorkspaceFolder 和 setWorkspaceReadState 处理器。先由 registerImports 取得失效函数，传给 registerPolicy，后者返回联合失效函数，供 registerArchiveDeletion、registerWorkflowTools 及卸载使用。删除、归档送出后即失效，导入送出或已创建工作区也失效。registerCliTools 内部独立管理 Lifecycle、Operations 与 CleanBrowserManager，顺序为额度、更新、授权、窗口。卸载先清工作流钩子与订阅者、联合失效、跟踪 hostPool.dispose()，主生命周期与 CLI 清理并行，重复调用返回同一个 closing Promise。
-- `agent.create.after` 接收 `{agent},context`，没有订阅者则退出。并发取 self 和 `context.paseo.agents.ref(agent.id).refresh()` 的 agent，要求 ID、工作区、父 ID 同创建事件，排除内部、后台、已归档和异机父项。最后读设置并核对两个 signal。订阅用 ctx.push，推送失败移除该订阅者。
+- 服务端在 registerWorkflowTools 之后调用 registerHiddenSubagents。用 `server.addHook` 绑定 6 个无副作用钩子（`agent.create.after`、`agent.turn.before`、`agent.turn.after`、`agent.permission.after`、`agent.close.after`、`agent.archive.after`，故意不注册 `agent.permission.before` 以避免 Paseo 0.22.3 的 20 秒审批通知延迟），均从事件取 agent，具体流程见第 3.4 节。多个创建钩子独立注册与移除。
+- 普通子代理的 `agent.create.after` 接收 `{agent},context`，没有订阅者则退出。并发取 self 和 `context.paseo.agents.ref(agent.id).refresh()` 的 agent，要求 ID、工作区、父 ID 同创建事件，排除内部、后台、已归档和异机父项。最后读设置并核对两个 signal。订阅用 ctx.push，推送失败移除该订阅者。
 - 客户端忽略自指及父主机不匹配。去重键为 JSON 数组字符串 `[hostId,workspaceId,agentId]`，pending 满 500 拒绝新增，opened 满 500 先淘汰最早键。每次重试重新取 self、校验 layout.workspaceId，查 `layout.get().tabs` 中 panelId 为 `paseo/agent`、params.agentId 相符的标签。已有子标签直接记成功，否则父标签存在才 `layout.open({panelId:"paseo/agent",params:{agentId}},{intent:"background"})`，须返回 tabId。明确身份不符直接退出。找不到父项、未取得 tabId 或临时异常才走 500ms 重试。
 
 ### 协议记法
 
-`s` 表示 z.string()，`b` 为布尔，`n` 为数字，`s+` 至少 1 字符，`s1…N` 长度 1 到 N，`s≤N` 允许空串。`I` 为 s1…512，`J` 为 s1…128。字段后问号表示可省略，类型含 `null` 表示可显式传空值。数组不隐含非空。默认 Zod object 在解析时剥离未声明键，只有标明 strict 的对象拒绝多余键。RPC 名称用第 2 节连字符形式，导出符号为其小驼峰形式，如 `getCliAuthStatus`。事件导出 `subagentCreated`。没有统一数值错误码，区分抛错、ok、error、unknown、needsReconfirm 和逐项 message，不能只看 Promise 是否 resolve。
+`s` 表示 z.string()，`b` 为布尔，`n` 为数字，`s+` 至少 1 字符，`s1…N` 长度 1 到 N，`s≤N` 允许空串。`I` 为 s1…512，`J` 为 s1…128。字段后问号表示可省略，类型含 `null` 表示可显式传空值。数组不隐含非空。默认 Zod object 在解析时剥离未声明键，只有标明 strict 的对象拒绝多余键。RPC 名称用第 2 节连字符形式，导出符号为其小驼峰形式，如 `getCliAuthStatus`。事件导出 `subagentCreated` 和 `hiddenSubagentsChanged`。没有统一数值错误码，区分抛错、ok、error、unknown、needsReconfirm 和逐项 message，不能只看 Promise 是否 resolve。
 
 ### D23　两份 v1 设置
 
@@ -354,6 +368,10 @@ UnarchivedCandidate = { id:I, workspaceId:I|null, title:s, status:s,
 
 扫描输入 {}，回 `{candidates:UnarchivedCandidate[],workspaceIds:I[]}`。候选按 updatedAt 字符串降序，缺时间用空串，workspaceIds 仅候选内非空去重值。批量归档收 hostId:I 和 1–20 个 `{id:I,workspaceId:I|null}`，空工作区跳过。响应 archivedIds 为 I[]，skipped、failed、unknown 均为 `{id:I,message:s}[]`。创建订阅输入 {}，事件在目标上加 parentAgentId:I、parentServerId:I|null、title:s|null。
 
+隐藏子任务订阅输入 `{hostId:I,agentId:I}`，事件 `{items:HiddenSubagentItem[]}`。每项固定为 `{id:I,workspaceId:I|null,title:s|null,status:initializing|running|idle|closed|error,provider:s,model:s|null,createdAt:s,pendingPermissionsCount:非负整数}`。workspaceId 缺省转 null，model 优先读 runtimeInfo.model，回退 agent.model，审批数取 pendingPermissions.length。跨工作区也计数，只允许同工作区打开。
+
+客户端注册 `hidden-subagents-pill`。用 `SettingsCard` 包裹每项一个 `SettingsAction`，label 取 `title || id.slice(0,8)`。运行、初始化或有待审批的会话均计为活跃，审批数累加。按功能清单第 5.2 节组装 label、title 和 hint。点击先核 child.workspaceId 和 layout.workspaceId 均匹配当前工作区，调用 `useWorkspaceLayout(workspaceId)` 返回对象的 `open({panelId:"paseo/agent",params:{agentId:child.id}},{intent:"reveal"})`，同步取得 tabId 后关窗，异常、无 tabId 或目标不匹配使用 `useToast().show` 的 warning 提示。
+
 ### D29　版本与更新作业
 
 cliTargetSchema 为 codex/antigravity，下文用 T 表示。检查输入 {}，返回 `{checkedAt:s,items:CliVersionItem[]}`。启动收 `{target:T}`，查询和取消收 `{jobId:J}`。启动与查询返回同一作业结构，取消只回 `{ok:b}`。
@@ -391,7 +409,9 @@ CliUsageRow = {target:T,label:s,status:available/not_logged_in/not_fetched/error
 
 通过插件 server 入口的 execCommand 运行 `PASEO_CLI || "paseo"`，argv 为 `["--home",paseoHome(),"daemon","status","--json"]`，shell=false，maxBuffer 256 KiB。要求 stdout JSON 中 connectedDaemon 恰为 reachable、serverId 匹配、ownerEndpoint 或 listen 为非空白字符串。从 `@getpaseo/client/node/lean` 导入 createLeanHostClient。连接键为 JSON 数组 `[serverId,endpoint,projectless]`，projectless 默认 true。clientId 分别为 archive-cleaner-history 和 archive-cleaner-workspaces，clientType 为 cli，connectTimeoutMs 6000，reconnect.enabled=false，capabilities 设 projectless_workspaces 等于该布尔值、all_providers=true。每次检查 connected 及 getLastServerInfoMessage().serverId。断线清探测缓存，使用计数归零才启动空闲计时。
 
-目录校验服务端用 `context.paseo.workspaces.ref(id).refresh()`，核实存在、id 匹配、archivingAt 为空且非 internal。以 workspaceDirectory 为源，须绝对路径，校验分支还要原值严格等于 expectedDirectory 且 realpath 结果无首尾空白。桌面先 `editor.listTargets({})` 找首个 kind=file-manager，取回验证结果后再次比较本机 ID 和 editor 对象身份，才 `openTarget({editorId:target.id,workspacePath:verifiedDirectory})`。启动分支 Windows 为 SystemRoot 下 explorer.exe，macOS 为 `/usr/bin/open` 传 `["-a","Finder",folder]`，Linux 用 xdg-open，其余系统拒绝。detached、忽略 stdio。spawn 后观察 1500ms，提前退出仅 0 或 Windows 1 算成功。
+目录校验服务端用 `context.paseo.workspaces.ref(id).refresh()`，核实存在、id 匹配、archivingAt 为空且非 internal。客户端用 `paseo.workspaces.ref(reference).refresh()` 直接读 workspaceDirectory，与菜单行的 directory 核对。将菜单原值作 expectedDirectory 传至校验分支。服务端只用自身刷新的绝对 workspaceDirectory 打开，含 worktree 时不用项目根目录。客户端与服务端复用 shared/sidebar.ts 的 sameWorkspaceDirectory。非空原文相同直接通过。对 Windows 绝对盘符和 UNC 路径，仅为比较而统一斜杠、折叠重复分隔符、去尾分隔符、识别扩展路径前缀并转小写。非 Windows 主机保持精确比较。Windows 上原值拼写不同还要对 win32.normalize(expectedDirectory) 与真实目录分别 bigint stat，比对 dev 和 ino，避免误开区分大小写的同名目录。
+
+服务端 realpath 后确认 isDirectory，校验分支要求无首尾空白并返回 verifiedDirectory。桌面拿到该值才调用 `editor.listTargets({})` 找首个 kind=file-manager，复核本机 ID 和 editor 对象身份，再 `openTarget({editorId:target.id,workspacePath:verifiedDirectory})`。路径原样传入，不加 filePath、引号或 URI 转义。缺少验证回执时提示检查版本，失败 Toast 展示最后取得的路径和错误原文，不再启动第二个窗口。启动分支 Windows 为 SystemRoot 下 explorer.exe，macOS 为 `/usr/bin/open` 传 `["-a","Finder",folder]`，Linux 用 xdg-open，其余系统拒绝。detached、忽略 stdio。spawn 后观察 1500ms，提前退出仅 0 或 Windows 1 算成功。
 
 ### D33　历史、活动字段与关系戳
 
@@ -450,7 +470,7 @@ TanStack Query 键前缀为 `["paseo-archive-cleaner",host.id,name]`，name 取 
 - 授权端为 `https://auth.openai.com/oauth/authorize`，换票端为 `https://auth.openai.com/oauth/token`。公开 client_id 为 `app_EMoamEEZ73f0CkXaXp7hrann`，redirect_uri 为 `http://127.0.0.1:1455/auth/callback`。verifier 和 state 分别用 32、24 随机字节转 base64url。response_type=code，code_challenge 为 verifier 的 SHA-256 转 base64url，code_challenge_method=S256。scope 为 `openid profile email offline_access api.connectors.read api.connectors.invoke`，id_token_add_organizations 与 codex_cli_simplified_flow 均为 true，originator 为 codex_cli_rs。
 - 手动完整 URL 限 HTTP、127.0.0.1 或 localhost、端口 1455、精确 /auth/callback 路径加查询，无片段。整体至多 4096，拒绝 ASCII 0–32 和 127。所有参数名唯一，state 按第 6 节核验。code 只允许英数、下划线、点、波浪号和连字符。拒绝回调须有非空 error 且完全没有 code。自动入口还要求唯一 Host、无 transfer-encoding、正文长度零。监听 headersTimeout 5 秒、requestTimeout 10 秒、socket 25 秒，有序关闭 1500ms 后强关。固定 HTML 成功 200、失败 400。
 - 换票 POST 表单 grant_type=authorization_code、code、redirect_uri、client_id、code_verifier，须 2xx 且非空字符串 access_token。auth.json 根写 auth_mode=chatgpt、OPENAI_API_KEY=null、tokens、last_refresh ISO。tokens 写 id_token、access_token、refresh_token、oauth_provenance（issuer 为授权站根地址，client_id 同上）。缺失的 ID 与刷新令牌用空串。依次从 ID 和访问令牌的 `https://api.openai.com/auth` 声明取 chatgpt_account_id、chatgpt_user_id，用户 ID 可再回退 ID 令牌 sub。有值才写 account_id、login_owner_id。重读配置、复核目录身份和会话后同目录同步 rename。
-- HTTPS 代理仅 http/https、根路径、无查询或片段。环境代理可将解码后的用户名密码组成 Basic Proxy-Authorization，仅发给代理。CONNECT 必须 200 且 head 为空。直连与隧道均校验证书。独立窗口另按第 6.3 节拒绝带凭据的代理。
+- HTTPS 代理仅 http/https、根路径、无查询或片段。环境代理可将解码后的用户名密码组成 Basic Proxy-Authorization，仅发给代理。CONNECT 使用 agent:false，要求 200 且 head 为空。交接原始 socket 后释放 connectReq 引用。直连和隧道的 https.request 均传 `agent: false as const`、目标 servername、`ALPNProtocols: ["http/1.1"]` 和 rejectUnauthorized:true，隧道另传 socket。Node 24 的一次性 Agent 不走请求选项里的 createConnection，不要组合使用。仅在代理 GET 的首次连接或 TLS 握手超过 4000ms，或 secureConnect 前发生 ECONNRESET、ETIMEDOUT 时，以剩余预算重建一次隧道。代理拒绝、证书错误、取消、已完成握手、POST 都不重试。收到完整 end 且 complete 为真才成功。统一清定时器和取消监听、销毁响应、请求、TLS 与代理连接。错误详情只用固定脱敏文案或 HTTP 状态码。独立窗口另按第 6.3 节拒绝带凭据的代理。
 - Antigravity 的 stdout 和 stderr 各保留去 ANSI 后最多 8192 字符的未完成行，提取不超过 8192 字符且无空白、引号或尖括号的 HTTPS 链接。检测到链接后的分隔符或等待满 8 秒就结束初始等待。提交禁 ASCII 0–31、127 和纯空白，trim 后加系统 EOL。进入 exchanging 就清 url，写成功后仍以进程 close 退出码为准。两来源终态统一清会话敏感字段。
 
 ### D39　重置与临时浏览器目录
@@ -477,9 +497,9 @@ Antigravity 退出码非零且 stderr 匹配未登录提示时直接归为未登
 
 ### 基准范围
 
-下方按文件折叠列出 53 个 UTF-8 无 BOM 的文本文件，含 5 个根文件、5 个共享模块、19 个服务端模块、24 个客户端模块。除用户可见行为外，保留完整 Zod 声明、回调 HTML、SVG、样式、作业输出、扩展脚本及各端错误分支，方便精确核验。未纳入安装产物、锁文件、测试套件、运行时数据或凭据。第 8 节测试命令只适用于另备相应测试资产的环境。
+下方按文件折叠列出 56 个 UTF-8 无 BOM 的文本文件，含 5 个根文件、6 个共享模块、20 个服务端模块、25 个客户端模块。除用户可见行为外，保留完整 Zod 声明、回调 HTML、SVG、样式、作业输出、扩展脚本及各端错误分支，方便精确核验。未纳入安装产物、锁文件、测试套件、运行时数据或凭据。第 8 节测试命令只适用于另备相应测试资产的环境。
 
-每段 `file` 注释按顺序给出相对路径、原换行、字节数和 SHA-256。五个波浪号围栏之间的内容包括最后一个换行。逐字复原时先按 LF 读取本文，再按标注还原。LF 表示全部换行用 LF，LF-finalCRLF 表示仅最后一个换行用 CRLF，禁止额外 trim、格式化或替换占位符。整组摘要为按附录顺序逐行拼接 `摘要 + 两个空格 + 相对路径 + LF` 后对 UTF-8 字节取 SHA-256，值为 `6d66e9258f5d7863129b7d412b47012228122fd6cae0fe61c9485cf028b41904`。更新版本时需同步正文、基准和摘要。
+每段 `file` 注释按顺序给出相对路径、原换行、字节数和 SHA-256。五个波浪号围栏之间的内容包括最后一个换行。逐字复原时先按 LF 读取本文，再按标注还原。LF 表示全部换行用 LF，LF-finalCRLF 表示仅最后一个换行用 CRLF，禁止额外 trim、格式化或替换占位符。整组摘要为按附录顺序逐行拼接 `摘要 + 两个空格 + 相对路径 + LF` 后对 UTF-8 字节取 SHA-256，值为 `2df0efc88c8d5340258cb4f137c0e217aa5168cb24ce58fe3c21dc956be7a6f1`。更新版本时需同步正文、基准和摘要。
 
 在三份文档所在目录用 Node 24 的 ES 模块模式运行下段，可在内存生成相对路径到 Buffer 的 files 映射并检查完整性。只解析文本，不执行其中的插件。需要落盘时只写入另建的空目录，保留相对层次。
 
@@ -498,7 +518,7 @@ for (const [, path, eol, size, digest, body] of doc.matchAll(pattern)) {
   files.set(path, bytes)
   inventory += digest + "  " + path + "\n"
 }
-if (files.size !== 53 || sha(inventory) !== "6d66e9258f5d7863129b7d412b47012228122fd6cae0fe61c9485cf028b41904") throw Error("文件集不匹配")
+if (files.size !== 56 || sha(inventory) !== "2df0efc88c8d5340258cb4f137c0e217aa5168cb24ce58fe3c21dc956be7a6f1") throw Error("文件集不匹配")
 console.log(files.size, sha(inventory))
 ```
 
@@ -578,14 +598,15 @@ console.log(files.size, sha(inventory))
 </details>
 
 <details>
-<summary><code>index.client.tsx</code> · 3742 B · LF</summary>
+<summary><code>index.client.tsx</code> · 3997 B · LF</summary>
 
-<!-- file index.client.tsx LF 3742 e07798ca2f279ccadaa5d29102d458cdd8658f31f83f21d60d4454df40464ab4 -->
+<!-- file index.client.tsx LF 3997 985473e3b74679a90be20883b2518d37bdffc7e82307137e07c591bbcba6af24 -->
 ~~~~~tsx
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { AgentArchivePill } from "./client/agent-archive-pill";
 import { ExtensionsScreen } from "./client/extensions-screen";
+import { HiddenSubagentsPill } from "./client/hidden-subagents-pill";
 import { ProjectPinnedSidebarView } from "./client/project-pinned-sidebar-view";
 import { SidebarUsageCard } from "./client/sidebar-usage-card";
 import { subagentCreated } from "./shared/workflow";
@@ -622,6 +643,11 @@ export default function contribute(client: PluginClientContext) {
     id: "agent-archive-pill",
     title: "关闭并归档",
     Component: AgentArchivePill,
+  });
+  const removeHiddenPill = client.addComposerPillItem({
+    id: "hidden-subagents-pill",
+    title: "隐藏子任务",
+    Component: HiddenSubagentsPill,
   });
   const removeProjectPinnedView = client.addSidebarView({
     id: "project-pinned-mobile",
@@ -674,6 +700,7 @@ export default function contribute(client: PluginClientContext) {
     opened.clear();
     unsubscribeSubagents();
     removeProjectPinnedView();
+    removeHiddenPill();
     removeArchivePill();
     removeUsageCard();
     removeItem();
@@ -685,15 +712,16 @@ export default function contribute(client: PluginClientContext) {
 </details>
 
 <details>
-<summary><code>index.server.ts</code> · 1793 B · LF-finalCRLF</summary>
+<summary><code>index.server.ts</code> · 1903 B · LF-finalCRLF</summary>
 
-<!-- file index.server.ts LF-finalCRLF 1793 9f1b1e8e8024c2b0de651d57199f5ac5aa8a1bcc7a390fd0cd7fa1fd13c387ea -->
+<!-- file index.server.ts LF-finalCRLF 1903 61a2d3946698fff2e1eede1b627d63be510a86004a8eb1a1b1448b7a8d0c2730 -->
 ~~~~~ts
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { openWorkspaceFolder, setWorkspaceReadState, sidebarHostSettings } from "./shared/sidebar";
 import { registerArchiveDeletion } from "./server/archive-delete";
 import { registerPolicy } from "./server/cleanup-policy";
 import { registerCliTools } from "./server/cli";
+import { registerHiddenSubagents } from "./server/hidden-subagents";
 import { applyWorkspaceReadState, hostPool, withHostClient } from "./server/host-client";
 import { registerImports } from "./server/import";
 import { Lifecycle } from "./server/lifecycle";
@@ -713,6 +741,7 @@ export default function register(server: PluginServerContext) {
   registerArchiveDeletion(server, life.signal, invalidate);
   const cleanupCli = registerCliTools(server);
   const cleanupWorkflow = registerWorkflowTools(server, life, invalidate);
+  registerHiddenSubagents(server, life);
   let closing: Promise<void> | undefined;
   return () => {
     if (!closing) {
@@ -728,7 +757,7 @@ export default function register(server: PluginServerContext) {
 
 </details>
 
-#### shared（5）
+#### shared（6）
 
 <details>
 <summary><code>shared/archive.ts</code> · 983 B · LF-finalCRLF</summary>
@@ -978,6 +1007,36 @@ export const getCliUsage = defineRpc({
 </details>
 
 <details>
+<summary><code>shared/hidden-subagents.ts</code> · 678 B · LF</summary>
+
+<!-- file shared/hidden-subagents.ts LF 678 029ec0f7523fd70a90e2af32b120b31004004382e711ef69df189c8c08a05b2a -->
+~~~~~ts
+import { defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+const id = z.string().min(1).max(512);
+const item = z.object({
+  id,
+  workspaceId: id.nullable(),
+  title: z.string().nullable(),
+  status: z.enum(["initializing", "running", "idle", "closed", "error"]),
+  provider: z.string(),
+  model: z.string().nullable(),
+  createdAt: z.string(),
+  pendingPermissionsCount: z.number().int().nonnegative(),
+});
+export type HiddenSubagentItem = z.infer<typeof item>;
+
+export const hiddenSubagentsChanged = defineSubscription({
+  name: "hidden-subagents-changed",
+  input: z.object({ hostId: id, agentId: id }),
+  event: z.object({ items: z.array(item) }),
+});
+~~~~~
+
+</details>
+
+<details>
 <summary><code>shared/import.ts</code> · 1288 B · LF-finalCRLF</summary>
 
 <!-- file shared/import.ts LF-finalCRLF 1288 825ddf6744b3fe4db3475be06c60e9c2c4d2a8d3e992505140cc02c3671fa945 -->
@@ -1023,15 +1082,33 @@ export const importSession = defineRpc({
 </details>
 
 <details>
-<summary><code>shared/sidebar.ts</code> · 3330 B · LF</summary>
+<summary><code>shared/sidebar.ts</code> · 4116 B · LF</summary>
 
-<!-- file shared/sidebar.ts LF 3330 a4f940f2b80f97faa40141629773e3e2f996eb3a71b51427bdf0de35ff44c9a5 -->
+<!-- file shared/sidebar.ts LF 4116 92be287b2a357f2a7f708ff4b5ae145b047230542514bba1c79bb4a23fb04728 -->
 ~~~~~ts
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const workspace = z.object({ hostId: z.string().min(1), workspaceId: z.string().min(1) });
 const success = z.object({ ok: z.literal(true) });
+
+// Only for comparing the sidebar snapshot with the daemon's directory.
+// Never send this key to the file manager or use it as a filesystem path.
+function windowsDirectoryKey(value: string) {
+  const path = value.replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\/(?=[a-z]:\/)/i, "");
+  if (!/^(?:[a-z]:\/|\/\/[^./?][^/]*\/[^/])/i.test(path)) return;
+  return path.toLowerCase().replace(/\/+/g, "/").replace(/\/$/, "");
+}
+
+export function sameWorkspaceDirectory(current: string, expected: string, allowWindows = true) {
+  if (!current || !expected) return false;
+  if (current === expected) return true;
+  if (!allowWindows) return false;
+  const key = windowsDirectoryKey(current);
+  return key !== undefined && key === windowsDirectoryKey(expected);
+}
 
 export const openWorkspaceFolder = defineRpc({
   name: "open-workspace-folder",
@@ -1234,7 +1311,7 @@ export const subagentCreated = defineSubscription({
 
 </details>
 
-#### server（19）
+#### server（20）
 
 <details>
 <summary><code>server/agent-history.ts</code> · 2066 B · LF-finalCRLF</summary>
@@ -2722,15 +2799,15 @@ export function registerAuth(server: PluginServerContext, life: Lifecycle, opera
 </details>
 
 <details>
-<summary><code>server/cli/https.ts</code> · 4648 B · LF-finalCRLF</summary>
+<summary><code>server/cli/https.ts</code> · 6575 B · LF-finalCRLF</summary>
 
-<!-- file server/cli/https.ts LF-finalCRLF 4648 4145265371f86b77488aa9844ca4a06cf8789d8dc627044606fded0345ab0763 -->
+<!-- file server/cli/https.ts LF-finalCRLF 6575 18a319eea26bb95cc4665b3a2c68e0974182815f53574f93be86ca66e2faaafb -->
 ~~~~~ts
 import { assertActive } from "../lifecycle";
 import { URL } from "node:url";
 import * as http from "node:http";
 import * as https from "node:https";
-import * as tls from "node:tls";
+import type { ConnectionOptions } from "node:tls";
 import type { Duplex } from "node:stream";
 
 interface RequestOptions {
@@ -2743,8 +2820,28 @@ interface RequestOptions {
 
 const MAX_BODY = 1024 * 1024;
 
-export function httpsRequestViaProxy(
+// Only fixed, credential-free messages from this helper may reach the UI.
+export class HttpsRequestError extends Error {
+  constructor(message: string, readonly retryable = false) { super(message); }
+}
+
+export async function httpsRequestViaProxy(url: string, options: RequestOptions) {
+  // A proxy can accept CONNECT and then stall or reset during TLS negotiation.
+  // Reserve time for one fresh tunnel on GET only. Never replay OAuth POST.
+  if (!options.proxyUrl || options.form != null) return requestOnce(url, options);
+  const deadline = Date.now() + options.timeoutMs;
+  try {
+    return await requestOnce(url, options, options.timeoutMs / 2);
+  } catch (err) {
+    const remaining = deadline - Date.now();
+    if (!(err instanceof HttpsRequestError) || !err.retryable || options.signal.aborted || remaining <= 0) throw err;
+    return requestOnce(url, { ...options, timeoutMs: remaining });
+  }
+}
+
+function requestOnce(
   url: string, { proxyUrl, headers, form, signal, timeoutMs }: RequestOptions,
+  handshakeMs?: number,
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     assertActive(signal);
@@ -2756,33 +2853,52 @@ export function httpsRequestViaProxy(
 
     let connectReq: http.ClientRequest | undefined;
     let tunnel: Duplex | undefined;
-    let tlsSocket: tls.TLSSocket | undefined;
     let request: http.ClientRequest | undefined;
     let response: http.IncomingMessage | undefined;
     let done = false;
+    let connected = false;
+    const handshakeTimer = handshakeMs == null ? undefined :
+      setTimeout(() => finish("代理连接或 TLS 握手超时。", undefined, true), handshakeMs);
     const timer = setTimeout(() => finish("HTTPS 请求超时。"), timeoutMs);
     const abort = () => finish("请求已取消。");
-    const fail = () => finish("HTTPS 连接或响应异常。");
+    const fail = (err?: NodeJS.ErrnoException) => {
+      const reset = err?.code === "ECONNRESET" || err?.code === "ETIMEDOUT";
+      if (proxy && !connected && reset) finish("代理连接或 TLS 握手中断。", undefined, true);
+      else finish("HTTPS 连接或响应异常。");
+    };
     signal.addEventListener("abort", abort, { once: true });
 
-    function finish(error?: string, body?: Buffer) {
+    function finish(error?: string, body?: Buffer, retryable = false) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearTimeout(handshakeTimer);
       signal.removeEventListener("abort", abort);
+      const status = response?.statusCode;
+      const tlsSocket = request?.socket;
       response?.destroy();
       request?.destroy();
       tlsSocket?.destroy();
       tunnel?.destroy();
       connectReq?.destroy();
-      if (error || !body || !response?.statusCode) reject(new Error(error ?? "响应异常。"));
-      else resolve({ status: response.statusCode, body: body.toString("utf8") });
+      if (error || !body || !status) reject(new HttpsRequestError(error ?? "响应异常。", retryable));
+      else resolve({ status, body: body.toString("utf8") });
     }
 
     function send() {
       if (done) return;
       try {
+        // With agent:false Node creates a one-shot HTTPS agent. Give TLS the
+        // raw CONNECT socket directly: this agent ignores createConnection.
+        const transport: ConnectionOptions = {
+          ...(tunnel ? { socket: tunnel } : {}),
+          servername: target.hostname,
+          ALPNProtocols: ["http/1.1"],
+          rejectUnauthorized: true,
+        };
         request = https.request(target, {
+          ...transport,
+          agent: false as const,
           method: form == null ? "GET" : "POST",
           headers: {
             ...headers,
@@ -2792,15 +2908,13 @@ export function httpsRequestViaProxy(
             }),
             Connection: "close",
           },
-          rejectUnauthorized: true,
-          ...(tlsSocket ? { createConnection: () => tlsSocket! } : { agent: false as const }),
         }, res => {
           if (done) { res.destroy(); return; }
           response = res;
           const chunks: Buffer[] = [];
           let bytes = 0;
           res.once("error", fail);
-          res.once("aborted", fail);
+          res.once("aborted", () => fail());
           res.on("data", (chunk: Buffer) => {
             bytes += chunk.length;
             if (bytes > MAX_BODY) finish("HTTPS 响应过大。");
@@ -2809,7 +2923,12 @@ export function httpsRequestViaProxy(
           // The HTTP parser handles framing. Decode UTF-8 once, across chunk boundaries.
           res.once("end", () => res.complete ? finish(undefined, Buffer.concat(chunks)) : fail());
         });
+        request.once("socket", socket => socket.once("secureConnect", () => {
+          connected = true;
+          clearTimeout(handshakeTimer);
+        }));
         request.once("error", fail);
+        request.once("close", () => { if (!response?.complete) fail(); });
         request.end(form);
       } catch { fail(); }
     }
@@ -2828,16 +2947,15 @@ export function httpsRequestViaProxy(
         headers: { Host: destination, ...(credentials ? { "Proxy-Authorization": "Basic " + credentials } : {}) },
       });
       connectReq.once("error", fail);
+      connectReq.once("close", () => { if (!tunnel) fail(); });
       connectReq.once("connect", (res, socket, head) => {
         if (done) { socket.destroy(); return; }
+        // Node detaches the socket and closes the CONNECT request here.
+        connectReq = undefined;
         tunnel = socket;
         socket.once("error", fail);
         if (res.statusCode !== 200 || head.length) return finish("代理拒绝建立安全连接。");
-        try {
-          tlsSocket = tls.connect({ socket, servername: target.hostname, rejectUnauthorized: true });
-          tlsSocket.once("error", fail);
-          tlsSocket.once("secureConnect", send);
-        } catch { fail(); }
+        send();
       });
       connectReq.end();
     } catch { fail(); }
@@ -3663,16 +3781,16 @@ export function registerUpdates(server: PluginServerContext, life: Lifecycle, op
 </details>
 
 <details>
-<summary><code>server/cli/usage.ts</code> · 8423 B · LF-finalCRLF</summary>
+<summary><code>server/cli/usage.ts</code> · 8500 B · LF-finalCRLF</summary>
 
-<!-- file server/cli/usage.ts LF-finalCRLF 8423 db580097e152338a919bc88784b19b5b8ee89cf6782dc9fc06cfde81693bcc80 -->
+<!-- file server/cli/usage.ts LF-finalCRLF 8500 c63d8b6065efbdf0c82dd0e973eb1e3f0e6970bae6875f94ba4f3557a50fa56f -->
 ~~~~~ts
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getCliUsage, type CliTarget, type CliUsageBar, type CliUsageRow } from "../../shared/cli";
 import { assertActive, type Lifecycle } from "../lifecycle";
-import { httpsRequestViaProxy } from "./https";
+import { HttpsRequestError, httpsRequestViaProxy } from "./https";
 import { codexHome, loadProviderConfig, providerCommand, runCommand } from "./runtime";
 
 function formatDurationLabel(seconds?: number | null): string {
@@ -3811,7 +3929,8 @@ export function registerUsage(server: PluginServerContext, life: Lifecycle) {
     const existing = pending.get(target);
     if (existing) return existing;
     const task = life.track((target === "codex" ? fetchCodexUsageDirect(life) : fetchAntigravityUsageDirect(life))
-      .catch(() => row(target, "error", "获取失败", "请检查登录状态、CLI 配置及网络。"))
+      .catch(err => row(target, "error", "获取失败",
+        err instanceof HttpsRequestError ? err.message : "请检查登录状态、CLI 配置及网络。"))
       .then(result => {
         // The promise identity is the generation token. Invalidated work cannot commit.
         if (life.disposed || pending.get(target) !== task) return;
@@ -3930,6 +4049,130 @@ export function claimHandles(keys: string[]) {
   if (keys.some(key => writing.has(key))) return;
   for (const key of keys) writing.add(key);
   return () => { for (const key of keys) writing.delete(key); };
+}
+~~~~~
+
+</details>
+
+<details>
+<summary><code>server/hidden-subagents.ts</code> · 4733 B · LF</summary>
+
+<!-- file server/hidden-subagents.ts LF 4733 ca7dde66f6840a4ffb22decaa2bfea588913149b96214d5fef917462fe55da68 -->
+~~~~~ts
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
+import { hiddenSubagentsChanged, type HiddenSubagentItem } from "../shared/hidden-subagents";
+import type { Lifecycle } from "./lifecycle";
+
+async function snapshot(paseo: PaseoApi, hostId: string, agentId: string, signal: AbortSignal) {
+  const items = new Map<string, HiddenSubagentItem>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const { entries, pageInfo } = await paseo.agents.list({
+      filter: { includeBackground: true, includeArchived: false },
+      page: { limit: 200, cursor }, signal, timeout: 8_000,
+    });
+    // 0.22.3 may finish an outstanding page even after cancellation.
+    if (signal.aborted) return;
+    for (const { agent } of entries) {
+      const parentServer = agent.labels?.["paseo.parent-server-id"];
+      if (agent.background !== true || agent.archivedAt || agent.internal ||
+          agent.labels?.["paseo.parent-agent-id"] !== agentId ||
+          (parentServer !== undefined && parentServer !== hostId)) continue;
+      items.set(agent.id, {
+        id: agent.id, workspaceId: agent.workspaceId ?? null, title: agent.title,
+        status: agent.status, provider: agent.provider, model: agent.runtimeInfo?.model ?? agent.model,
+        createdAt: agent.createdAt, pendingPermissionsCount: agent.pendingPermissions.length,
+      });
+    }
+    if (!pageInfo.hasMore) break;
+    cursor = pageInfo.nextCursor ?? undefined;
+    if (!cursor || cursors.has(cursor)) throw new Error("隐藏子任务分页游标无效。");
+    cursors.add(cursor);
+  } while (cursor);
+  return [...items.values()].sort((a, b) =>
+    Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+const hooks = [
+  "agent.create.after", "agent.turn.before", "agent.turn.after", "agent.permission.before",
+  "agent.permission.after", "agent.close.after", "agent.archive.after",
+] as const;
+
+export function registerHiddenSubagents(server: PluginServerContext, life: Lifecycle) {
+  const watchers = new Set<{ notify(agent: PluginHookAgent): void; stop(): void }>();
+  const notify = async ({ agent }: { agent: PluginHookAgent }) => {
+    if (agent.background) for (const watcher of watchers) watcher.notify(agent);
+  };
+  const removers = hooks.map(name => server.addHook(name, notify));
+  life.signal.addEventListener("abort", () => {
+    for (const remove of removers) remove();
+    for (const watcher of watchers) watcher.stop();
+  }, { once: true });
+
+  server.handle(hiddenSubagentsChanged, async ({ hostId, agentId }, ctx) => {
+    if (life.disposed || ctx.signal.aborted) return;
+    const { self } = await life.track(ctx.paseo.hosts.list());
+    if (life.disposed || ctx.signal.aborted || hostId !== self.serverId) return;
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    let cancelTimer: (() => void) | undefined;
+    let previous: string | undefined;
+    let knownIds = new Set<string>();
+    let reading = false;
+    let queued = false;
+
+    function stop() {
+      controller.abort();
+      cancelTimer?.();
+      watchers.delete(watcher);
+      ctx.signal.removeEventListener("abort", stop);
+    }
+    async function refresh() {
+      if (signal.aborted) return;
+      if (reading) { queued = true; return; }
+      reading = true;
+      try {
+        const items = await snapshot(ctx.paseo, hostId, agentId, signal);
+        if (!items || signal.aborted || queued) return;
+        const json = JSON.stringify(items);
+        if (previous === json) return;
+        knownIds = new Set(items.map(item => item.id));
+        try {
+          await ctx.push({ items });
+          previous = json;
+        } catch { stop(); }
+      } catch {
+        // Keep the last complete snapshot. Only another lifecycle event retries.
+        if (!signal.aborted) console.warn("隐藏子任务读取失败，等待下一次事件。");
+      } finally {
+        reading = false;
+        if (queued && !signal.aborted) {
+          queued = false;
+          void life.track(refresh());
+        }
+      }
+    }
+    const watcher = {
+      stop,
+      notify(agent: PluginHookAgent) {
+        // A close/archive event may arrive after the child has lost its parent label.
+        if (agent.parentAgentId !== agentId && !knownIds.has(agent.id)) return;
+        cancelTimer?.();
+        queued = false;
+        cancelTimer = life.later(150, () => {
+          cancelTimer = undefined;
+          void life.track(refresh());
+        });
+      },
+    };
+    watchers.add(watcher);
+    ctx.signal.addEventListener("abort", stop, { once: true });
+    await life.track(refresh());
+    return stop;
+  });
 }
 ~~~~~
 
@@ -4565,16 +4808,16 @@ export class Lifecycle {
 </details>
 
 <details>
-<summary><code>server/open-workspace-folder.ts</code> · 2725 B · LF-finalCRLF</summary>
+<summary><code>server/open-workspace-folder.ts</code> · 3740 B · LF-finalCRLF</summary>
 
-<!-- file server/open-workspace-folder.ts LF-finalCRLF 2725 84af1087be79ef5fc24a0c5679478cdb24e9eac782fadf015607838bd4555fb9 -->
+<!-- file server/open-workspace-folder.ts LF-finalCRLF 3740 53635fbd1eeb92ca0bdec10f931b21eee25519431a18ae34ed70b4379fec217d -->
 ~~~~~ts
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { spawn } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
-import type { openWorkspaceFolder } from "../shared/sidebar";
+import { isAbsolute, join, win32 } from "node:path";
+import { sameWorkspaceDirectory, type openWorkspaceFolder } from "../shared/sidebar";
 import { currentHost, requireActiveWorkspace } from "./host-client";
 
 export async function showWorkspaceFolder(
@@ -4586,17 +4829,30 @@ export async function showWorkspaceFolder(
   await currentHost(context, input.hostId);
   const workspace = requireActiveWorkspace(await context.paseo.workspaces.ref(workspaceId).refresh(), workspaceId);
   const path = workspace.workspaceDirectory;
-  if (!path || !isAbsolute(path)) throw new Error("工作区没有可用的目录。");
+  if (!path || !isAbsolute(path)) throw new Error(`工作区没有可用的绝对目录（${path || "空路径"}）。`);
+  const windows = process.platform === "win32";
+  const expected = "validateWorkspaceId" in input ? input.expectedDirectory : undefined;
+  if (expected !== undefined && !sameWorkspaceDirectory(path, expected, windows)) {
+    throw new Error(`工作区目录已改变，原目录「${expected}」，当前目录「${path}」。`);
+  }
   const folder = await realpath(path);
-  if (!(await stat(folder)).isDirectory()) throw new Error("工作区路径不是目录。");
+  const actual = await stat(folder, { bigint: true });
+  if (!actual.isDirectory()) throw new Error(`工作区路径「${folder}」不是目录。`);
+  // A Windows directory can opt into case sensitivity. Confirm equivalent
+  // spellings identify the same directory before handing the daemon path to Electron.
+  if (windows && expected !== undefined && expected !== path) {
+    const original = await stat(win32.normalize(expected), { bigint: true });
+    if (original.dev !== actual.dev || original.ino !== actual.ino) {
+      throw new Error(`工作区目录已改变，原目录「${expected}」，当前真实目录「${folder}」。`);
+    }
+  }
 
   if (signal?.aborted) throw new Error("插件已停用。");
   if ("validateWorkspaceId" in input) {
-    if (path !== input.expectedDirectory || folder.trim() !== folder) throw new Error("工作区目录已改变或无效。");
+    if (folder.trim() !== folder) throw new Error(`桌面端无法保留目录「${folder}」首尾的空白字符。`);
     return { ok: true, verifiedDirectory: folder };
   }
 
-  const windows = process.platform === "win32";
   const command = windows ? join(process.env.SystemRoot || "C:\\Windows", "explorer.exe")
     : process.platform === "darwin" ? "/usr/bin/open"
     : process.platform === "linux" ? "xdg-open" : null;
@@ -4621,6 +4877,8 @@ export async function showWorkspaceFolder(
       if (code === 0 || (windows && code === 1)) resolve();
       else reject(new Error(`文件管理器启动失败（${signal ?? code}）。`));
     });
+  }).catch(error => {
+    throw new Error(`主机打开真实目录「${folder}」失败，${String(error)}`);
   });
   return { ok: true };
 }
@@ -4807,7 +5065,7 @@ export function registerWorkflowTools(server: PluginServerContext, life: Lifecyc
 
 </details>
 
-#### client（24）
+#### client（25）
 
 <details>
 <summary><code>client/agent-archive-pill.tsx</code> · 6294 B · LF-finalCRLF</summary>
@@ -6428,6 +6686,95 @@ function HostExtensions(props: Props) {
 </details>
 
 <details>
+<summary><code>client/hidden-subagents-pill.tsx</code> · 3453 B · LF</summary>
+
+<!-- file client/hidden-subagents-pill.tsx LF 3453 eaa626dc9d0281ab9baae84ba2e6e34086feb8ed3c8ab258c1f47144ec5ca7a9 -->
+~~~~~tsx
+import { useSubscription, useWorkspaceLayout, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import { ComposerPill, Modal, SettingsAction, SettingsCard, useToast } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
+import { hiddenSubagentsChanged, type HiddenSubagentItem } from "../shared/hidden-subagents";
+
+const statusText = {
+  initializing: "初始化中", running: "运行中", idle: "空闲", closed: "已关闭", error: "异常",
+};
+
+function summary(items: HiddenSubagentItem[]) {
+  const active = items.filter(item =>
+    item.status === "running" || item.status === "initializing" || item.pendingPermissionsCount > 0);
+  const pending = active.reduce((count, item) => count + item.pendingPermissionsCount, 0);
+  const running = active.some(item => item.status === "running" || item.status === "initializing");
+  return [
+    `隐藏子任务 ${items.length}`,
+    running && `${active.length} 运行中`,
+    pending > 0 && `${pending} 待审批`,
+  ].filter(Boolean).join(" · ");
+}
+
+export function HiddenSubagentsPill(props: PluginComposerPillItemProps) {
+  return <TargetPill key={JSON.stringify([props.host.id, props.workspaceId, props.agentId])} {...props} />;
+}
+
+function TargetPill({ host, workspaceId, agentId }: PluginComposerPillItemProps) {
+  const [items, setItems] = useState<HiddenSubagentItem[]>([]);
+  const [open, setOpen] = useState(false);
+  const layout = useWorkspaceLayout(workspaceId);
+  const toast = useToast();
+  const subscription = useSubscription(hiddenSubagentsChanged, { hostId: host.id, agentId }, event => {
+    setItems(event.items);
+    if (event.items.length === 0) setOpen(false);
+  });
+  if (items.length === 0 || subscription.status === "error" || subscription.status === "closed") return null;
+  const label = summary(items);
+
+  function reveal(child: HiddenSubagentItem) {
+    if (child.workspaceId !== workspaceId) {
+      toast.show(child.workspaceId ? "该子任务位于其他工作区，请前往对应工作区查看。" : "该子任务没有可用的工作区。",
+        { variant: "warning" });
+      return;
+    }
+    try {
+      if (layout.workspaceId !== workspaceId || !layout.open({
+        panelId: "paseo/agent", params: { agentId: child.id },
+      }, { intent: "reveal" }).tabId) throw new Error("未能定位会话标签页。");
+      setOpen(false);
+    } catch {
+      toast.show("打开子任务对话失败，请检查当前工作区和会话是否可用。", { variant: "warning" });
+    }
+  }
+
+  return (
+    <>
+      <ComposerPill icon="EyeOff" label={label} title={label} onPress={() => setOpen(true)} />
+      {open ? (
+        <Modal title="隐藏子任务" open onOpenChange={setOpen}>
+          <Modal.Content>
+            <SettingsCard>
+              {items.map(item => (
+                <SettingsAction
+                  key={item.id}
+                  label={item.title || item.id.slice(0, 8)}
+                  hint={[
+                    statusText[item.status],
+                    item.pendingPermissionsCount > 0 && `${item.pendingPermissionsCount} 待审批`,
+                    [item.provider, item.model].filter(Boolean).join(" / "),
+                  ].filter(Boolean).join(" · ")}
+                  actionLabel="打开对话"
+                  onPress={() => reveal(item)}
+                />
+              ))}
+            </SettingsCard>
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </>
+  );
+}
+~~~~~
+
+</details>
+
+<details>
 <summary><code>client/import-screen.tsx</code> · 8313 B · LF-finalCRLF</summary>
 
 <!-- file client/import-screen.tsx LF-finalCRLF 8313 1229a4d092b2f82dd358136bf02de973b355ad2f13882e3838c284565c36c124 -->
@@ -6621,9 +6968,9 @@ export function ImportScreen(props: PluginScreenProps) {
 </details>
 
 <details>
-<summary><code>client/project-pinned-sidebar-view.tsx</code> · 38590 B · LF</summary>
+<summary><code>client/project-pinned-sidebar-view.tsx</code> · 39045 B · LF</summary>
 
-<!-- file client/project-pinned-sidebar-view.tsx LF 38590 cb9d235ccf79b1f4fb1168693f6204e51f6dd2eef6a99db73e779e543d22bbd4 -->
+<!-- file client/project-pinned-sidebar-view.tsx LF 39045 bdd4969d471a9d5612f215c9c838ca04cf5b9f05abe4961157abe9325d47b426 -->
 ~~~~~tsx
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import {
@@ -6643,7 +6990,7 @@ import {
   activityIndex, composeOrder, orderRows, readStamp, resolveSort,
   sidebarQueries, STATUS, STATUS_ORDER, UNGROUPED_KEY, visibleRows, workspaceClipboardPath,
 } from "./sidebar-model";
-import { openWorkspaceFolder, setWorkspaceReadState } from "../shared/sidebar";
+import { openWorkspaceFolder, sameWorkspaceDirectory, setWorkspaceReadState } from "../shared/sidebar";
 import { PreferencesMenu, SidebarMenu, type Anchor, type MenuItems } from "./sidebar-menu";
 import { SidebarMetaProvider } from "./sidebar-meta";
 import { DragMode, Interaction, UI, useUI, type Hit, type Menu, type SidebarUI, type Target } from "./sidebar-context";
@@ -7257,21 +7604,29 @@ export function ProjectPinnedSidebarView({ active, navigation, theme, layout }: 
     if (directory.trim() && folderHost === reference.hostId) {
       menuItems.push({ icon: "FolderOpen", label: "在文件管理器中打开", run: () => {
         const { hostId, id } = reference;
+        let path = directory;
         const open = async () => {
           const current = await folderHostId(async () => (await paseo.hosts.list()).self.serverId);
           if (!mounted.current) return;
           if (current !== hostId) throw new Error("文件管理器所在主机已改变。");
           return openInFileManager(hostId, async () => {
             const fresh = await paseo.workspaces.ref(reference).refresh();
-            if (!mounted.current || !fresh || fresh.id !== id || fresh.internal || fresh.archivingAt != null ||
-                fresh.workspaceDirectory !== directory) throw new Error("工作区目录已改变或不可用。");
+            if (!mounted.current || !fresh || fresh.id !== id || fresh.internal || fresh.archivingAt != null) {
+              throw new Error("工作区已不可用。");
+            }
+            if (!sameWorkspaceDirectory(fresh.workspaceDirectory, directory)) {
+              throw new Error(`工作区目录已改变，当前目录「${fresh.workspaceDirectory || "空路径"}」。`);
+            }
+            path = fresh.workspaceDirectory;
             const result = await openFolder({ hostId, validateWorkspaceId: id, expectedDirectory: directory });
-            return mounted.current ? result.verifiedDirectory : undefined;
+            if (!result.verifiedDirectory) throw new Error("主机未返回校验后的目录，请检查客户端与主机插件版本。");
+            path = result.verifiedDirectory;
+            return mounted.current ? path : undefined;
           }, () => openFolder({ hostId, workspaceId: id }));
         };
         void open().then(route => {
           if (route === "rpc") toast.show("已在主机启动文件管理器", { variant: "info" });
-        }).catch(error => toast.show("打开文件夹失败，" + String(error), { variant: "warning" }));
+        }).catch(error => toast.show(`打开文件夹「${path}」失败，${String(error)}`, { variant: "warning" }));
       } });
     }
     menuItems.push(
@@ -10069,9 +10424,9 @@ export function useLive() {
 </details>
 
 <details>
-<summary><code>client/web.ts</code> · 29142 B · LF</summary>
+<summary><code>client/web.ts</code> · 29298 B · LF</summary>
 
-<!-- file client/web.ts LF 29142 90cb51be0904c413b0b7fe1c4eb2fdc7923423ee583f5522376bc0c5e72e9e04 -->
+<!-- file client/web.ts LF 29298 2e20be806ae607c9302e771c62683a7013f4dc7d0fed691d36889ebd05a444b9 -->
 ~~~~~ts
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { Platform, type View } from "react-native";
@@ -10199,10 +10554,12 @@ export async function openInFileManager(
     if ((await fallback())?.ok !== true) throw new Error("主机未确认文件管理器已启动。");
     return "rpc";
   }
-  const target = (await editor.listTargets({})).find(item => item.kind === "file-manager");
-  if (!target?.id) throw new Error("桌面端未找到可用的文件管理器。");
+  // Keep the real path for diagnostics even if target discovery fails. The
+  // desktop bridge takes a native path, with no URI encoding or shell quoting.
   const workspacePath = await verifyDirectory();
   if (!workspacePath || workspacePath.trim() !== workspacePath) throw new Error("工作区没有可用的目录。");
+  const target = (await editor.listTargets({})).find(item => item.kind === "file-manager");
+  if (!target?.id) throw new Error("桌面端未找到可用的文件管理器。");
   const desktop = desktopHost();
   const local = (await desktop?.invoke?.("desktop_daemon_status"))?.serverId?.trim();
   if (!local || local !== hostId || desktopEditor(desktopHost()) !== editor) {

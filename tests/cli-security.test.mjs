@@ -6,7 +6,6 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFi
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Duplex } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -308,70 +307,109 @@ test("source mutual exclusion, bounded output, prerelease order and stdin valida
   assert.ok(validStdinCode("ok"));
 });
 
-function tunnelFixture(payload) {
-  let encrypted;
+// Test-only self-signed identity for the reserved name example.invalid.
+// The client trusts it for this loopback fixture only.
+const cert = `-----BEGIN CERTIFICATE-----
+MIIBQjCB6aADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD2V4YW1wbGUu
+aW52YWxpZDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowGjEYMBYG
+A1UEAwwPZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+wV+SHsXUlg3/ALLjBlAAy/eQ+IRtM52o6IfGV7H17ZPT8E3bJ3bZC4q2QCCJr7jM
+jJnesDlUq90dWJGd9Cl8MaMeMBwwGgYDVR0RBBMwEYIPZXhhbXBsZS5pbnZhbGlk
+MAoGCCqGSM49BAMCA0gAMEUCIQDSh73EFP9VVBOGoBrH0h/Vw8fHQUNMlyfLTWBl
+fcG2OwIgcvTNb2389BLg6dINlXsyoA9cwBcVxB0NHzAmg0PGfos=
+-----END CERTIFICATE-----`;
+const key = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgq3od6fbP5xJjKZvD
+AELW1rLjaTaErNRMmERR6KKgg1KhRANCAATBX5IexdSWDf8AsuMGUADL95D4hG0z
+najoh8ZXsfXtk9PwTdsndtkLirZAIImvuMyMmd6wOVSr3R1YkZ30KXwx
+-----END PRIVATE KEY-----`;
+
+async function tunnelFixture(t, payload, { first, trusted = true } = {}) {
   let wire = "";
-  let connect;
+  let tunnel, encrypted;
+  let attempts = 0;
   const done = Promise.withResolvers();
+  const http = require("node:http");
+  const https = require("node:https");
+  const tls = require("node:tls");
+  const target = tls.createServer({ key, cert, ALPNProtocols: ["http/1.1"] }, socket => {
+    assert.equal(socket.servername, "example.invalid");
+    assert.equal(socket.alpnProtocol, "http/1.1");
+    let sent = false;
+    socket.on("error", () => {}); // The client deliberately aborts some responses.
+    socket.on("data", chunk => {
+      wire += chunk.toString();
+      if (sent || !wire.includes("\r\n\r\n")) return;
+      sent = true;
+      done.resolve();
+      for (const part of payload ?? []) socket.write(part);
+    });
+  });
+  const proxy = http.createServer();
+  const sockets = new Set();
+  proxy.on("connect", (request, socket, head) => {
+    assert.equal(request.url, "example.invalid:443");
+    assert.equal(request.headers.authorization, undefined);
+    assert.equal(head.length, 0);
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    const mode = ++attempts === 1 ? first : undefined;
+    if (mode === "denied") return socket.end("HTTP/1.1 407 Forbidden\r\n\r\n");
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (mode === "stall") return socket.resume();
+    if (mode === "reset") return socket.end();
+    target.emit("connection", socket);
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    return new Promise(resolve => proxy.close(resolve));
+  });
   const { load } = harness(root, {
     "node:http": { request(options) {
       assert.equal(options.method, "CONNECT");
-      connect = Object.assign(new EventEmitter(), {
-        end() { this.emit("connect", { statusCode: 200 }, { once() {}, destroy() {} }, Buffer.alloc(0)); },
-        destroy() {},
-      });
-      return connect;
+      assert.equal(options.agent, false);
+      const req = http.request(options);
+      req.once("connect", (_, socket) => { tunnel = socket; });
+      return req;
     } },
-    "node:tls": { connect(options) {
+    "node:https": { request(url, options, handler) {
+      assert.equal(options.agent, false);
       assert.equal(options.rejectUnauthorized, true);
+      assert.equal(options.socket, tunnel);
       assert.equal(options.servername, "example.invalid");
-      encrypted = new Duplex({
-        read() {},
-        write(chunk, _, cb) {
-          wire += chunk.toString();
-          if (wire.includes("\r\n\r\n")) {
-            done.resolve();
-            if (payload) process.nextTick(() => {
-              for (const part of payload) encrypted.push(part);
-            });
-          }
-          cb();
-        },
-      });
-      process.nextTick(() => encrypted.emit("secureConnect"));
-      return encrypted;
-    } },
-    "node:https": { request(target, options, handler) {
-      // Assert the request is wired to our memory-only transport before invoking
-      // the real Node HTTPS request and HTTP response parser. No network access.
-      assert.equal(options.createConnection(), encrypted);
-      return require("node:https").request(target, options, handler);
+      assert.deepEqual(options.ALPNProtocols, ["http/1.1"]);
+      const req = https.request(url, { ...options, ca: trusted ? cert : [], lookup: forbidden }, handler);
+      req.once("socket", socket => { encrypted = socket; });
+      return req;
     } },
   });
   const { httpsRequestViaProxy } = load("./cli/https");
   return {
-    start: (signal, form) => httpsRequestViaProxy("https://example.invalid/path", {
-      proxyUrl: "http://proxy.invalid:80", timeoutMs: 2000, signal, form,
+    start: (signal, form, timeoutMs = 2000) => httpsRequestViaProxy("https://example.invalid/path", {
+      proxyUrl: "http://127.0.0.1:" + proxy.address().port, timeoutMs, signal, form,
     }),
-    wire: () => wire, destroyed: () => encrypted.destroyed, ready: done.promise,
+    wire: () => wire, attempts: () => attempts, ready: done.promise,
+    destroyed: () => encrypted.destroyed && tunnel.destroyed,
   };
 }
 
-test("standard HTTPS parser handles UTF-8 split across byte-counted chunks over a memory-only tunnel", async () => {
+test("agent:false keeps CONNECT and verified TLS on one loopback tunnel and parses split UTF-8", async t => {
   const data = Buffer.from("中文消息");
   const parts = [data.subarray(0, 2), data.subarray(2)];
   const frame = [Buffer.from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")];
   for (const p of parts) frame.push(Buffer.from(p.length.toString(16) + "\r\n"), p, Buffer.from("\r\n"));
   frame.push(Buffer.from("0\r\n\r\n"));
-  const fixture = tunnelFixture(frame);
+  const fixture = await tunnelFixture(t, frame);
   const result = await fixture.start(new AbortController().signal, "mode=test");
   assert.deepEqual(result, { status: 200, body: "中文消息" });
   assert.match(fixture.wire(), /^POST \/path HTTP\/1\.1/);
   assert.equal(fixture.destroyed(), true);
 });
 
-test("abort and response limit destroy the TLS socket and reject incomplete responses", async () => {
-  const fixture = tunnelFixture();
+test("abort and response limit destroy the TLS socket and reject incomplete responses", async t => {
+  const fixture = await tunnelFixture(t);
   const controller = new AbortController();
   const request = fixture.start(controller.signal);
   await fixture.ready;
@@ -379,12 +417,74 @@ test("abort and response limit destroy the TLS socket and reject incomplete resp
   controller.abort();
   await assert.rejects(request, /取消/);
   assert.ok(fixture.destroyed());
-  const oversized = tunnelFixture([
+  const oversized = await tunnelFixture(t, [
     Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n"),
     Buffer.alloc(1048577),
   ]);
   await assert.rejects(oversized.start(new AbortController().signal), /过大/);
   assert.ok(oversized.destroyed());
+  assert.equal(oversized.attempts(), 1);
+});
+
+test("only GET retries a reset or stalled handshake over a fresh tunnel within the same deadline", async t => {
+  const signal = new AbortController().signal;
+  for (const first of ["reset", "stall"]) {
+    const fixture = await tunnelFixture(t, ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"], { first });
+    assert.deepEqual(await fixture.start(signal, undefined, 1000), { status: 200, body: "{}" });
+    assert.equal(fixture.attempts(), 2);
+    assert.ok(fixture.destroyed());
+  }
+  const post = await tunnelFixture(t, [], { first: "reset" });
+  await assert.rejects(post.start(signal, "code=test"), /握手中断/);
+  assert.equal(post.attempts(), 1);
+  const denied = await tunnelFixture(t, [], { first: "denied" });
+  await assert.rejects(denied.start(signal), /代理拒绝/);
+  assert.equal(denied.attempts(), 1);
+  const untrusted = await tunnelFixture(t, [], { trusted: false });
+  await assert.rejects(untrusted.start(signal), /连接或响应异常/);
+  assert.equal(untrusted.attempts(), 1);
+});
+
+test("direct HTTPS also disables pooling and never passes a tunnel", async () => {
+  let direct;
+  const { load } = harness(root, { "node:https": { request(_, options) { direct = options; throw Error("stop"); } } });
+  await assert.rejects(load("./cli/https").httpsRequestViaProxy("https://example.invalid", {
+    timeoutMs: 1000, signal: new AbortController().signal,
+  }));
+  assert.equal(direct.agent, false);
+  assert.equal(direct.socket, undefined);
+  assert.equal(direct.rejectUnauthorized, true);
+});
+
+test("Codex usage RPC honors provider HTTPS proxy precedence and returns validated usage bars", async t => {
+  const { load, env } = harness(await sample(t), {
+    "./https": { httpsRequestViaProxy: async (url, options) => {
+      assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+      assert.equal(options.proxyUrl, "http://127.0.0.1:7890");
+      assert.equal(options.headers.Authorization, "Bearer sample");
+      assert.equal(options.headers["ChatGPT-Account-Id"], "sample-id");
+      assert.equal(options.timeoutMs, 8000);
+      return { status: 200, body: JSON.stringify({ rate_limit: {
+        primary_window: { used_percent: 41, limit_window_seconds: 18000 },
+      } }) };
+    } },
+  });
+  env.HTTPS_PROXY = "http://ignored.invalid";
+  await mkdir(env.PASEO_HOME);
+  await mkdir(env.CODEX_HOME);
+  await writeFile(join(env.PASEO_HOME, "config.json"), JSON.stringify({ agents: { providers: {
+    codex: { env: { https_proxy: "http://127.0.0.1:7890", HTTP_PROXY: "http://fallback.invalid" } },
+  } } }));
+  await writeFile(join(env.CODEX_HOME, "auth.json"), JSON.stringify({
+    tokens: { access_token: "sample", account_id: "sample-id" },
+  }));
+  const life = new (load("./lifecycle").Lifecycle)();
+  t.after(() => life.dispose());
+  const { rpc, server } = handlers();
+  load("./cli/usage").registerUsage(server, life);
+  const { rows } = await rpc["get-cli-usage"]({ target: "codex", refresh: true });
+  assert.equal(rows[0].status, "available");
+  assert.equal(rows[0].summaryText, "5h 41%");
 });
 
 function child() {

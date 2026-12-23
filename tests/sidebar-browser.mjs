@@ -418,12 +418,15 @@ try {
     await action("RowA", "复制分支名称");
     const copiedPath = await page.evaluate(() => r(3356).requireWorkspaceDirectory({ workspaceDirectory: "C:\\Example Repo\\RowA" }));
     assert.deepEqual(await events("copy"), [["copy", copiedPath], ["copy", "feature/RowA"]]);
+    await page.evaluate(() => { window.workspacePatch = { workspaceDirectory: "c:/example repo/rowa/" }; });
     await action("RowA", "在文件管理器中打开");
     assert.deepEqual(await events("list"), [["list", {}]]);
     assert.deepEqual(await events("open"), [["open", { editorId: "explorer", workspacePath: "C:\\Example Repo\\RowA" }]]);
     await page.evaluate(() => { window.paseoDesktop.editor.openTarget = async () => { throw Error("test bridge"); }; });
     await action("RowA", "在文件管理器中打开");
     await toast("test bridge");
+    assert.ok((await events("toast")).some(([, text]) =>
+      text.includes("C:\\Example Repo\\RowA") && text.includes("Error: test bridge")));
     const requests = await events("open-workspace-folder");
     assert.equal(requests.length, 2);
     assert.ok(requests.every(([, input]) => input.validateWorkspaceId === "RowA" && input.expectedDirectory.endsWith("RowA")));

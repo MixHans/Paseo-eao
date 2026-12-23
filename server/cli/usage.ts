@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getCliUsage, type CliTarget, type CliUsageBar, type CliUsageRow } from "../../shared/cli";
 import { assertActive, type Lifecycle } from "../lifecycle";
-import { httpsRequestViaProxy } from "./https";
+import { HttpsRequestError, httpsRequestViaProxy } from "./https";
 import { codexHome, loadProviderConfig, providerCommand, runCommand } from "./runtime";
 
 function formatDurationLabel(seconds?: number | null): string {
@@ -142,7 +142,8 @@ export function registerUsage(server: PluginServerContext, life: Lifecycle) {
     const existing = pending.get(target);
     if (existing) return existing;
     const task = life.track((target === "codex" ? fetchCodexUsageDirect(life) : fetchAntigravityUsageDirect(life))
-      .catch(() => row(target, "error", "获取失败", "请检查登录状态、CLI 配置及网络。"))
+      .catch(err => row(target, "error", "获取失败",
+        err instanceof HttpsRequestError ? err.message : "请检查登录状态、CLI 配置及网络。"))
       .then(result => {
         // The promise identity is the generation token. Invalidated work cannot commit.
         if (life.disposed || pending.get(target) !== task) return;

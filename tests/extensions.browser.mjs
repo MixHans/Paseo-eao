@@ -17,8 +17,18 @@ function mount(sources) {
   let risk = false;
   const resolve = id => ({ workspaceId: id, get: () => ({
     tabs: [{ id: "tab", panelId: "paseo/agent", params: { agentId: window.reopened && id === "other" ? "two" : "agent" } }],
-  }), close: tab => calls.push(["closed", tab]) });
+  }), close: tab => calls.push(["closed", tab]),
+    open: (target, options) => { calls.push(["reveal", target, options]); return { tabId: "new" }; },
+  });
+  const { useSubscription, PluginRpcProvider } = r(771);
+  const subscribe = (method, input, observer) => {
+    calls.push(["subscribe", method, input]);
+    window.hidden = { input, push: observer.event };
+    const release = () => calls.push(["released", input]);
+    return Object.assign(release, { ready: Promise.resolve(), release });
+  };
   const client = {
+    useSubscription,
     useWorkspaceLayout: resolve,
     useRpc: contract => {
       const id = React.useContext(host);
@@ -86,12 +96,14 @@ function mount(sources) {
   }
   const Screen = load("./extensions-screen").ExtensionsScreen;
   const Pill = load("./agent-archive-pill").AgentArchivePill;
+  const Hidden = load("./hidden-subagents-pill").HiddenSubagentsPill;
   const theme = r(3180).toPluginTheme(r(350).lightTheme);
   window.show = (id, tab) => {
     const props = { host: { id, label: id }, layout: { compact: false }, params: { tab }, theme,
       resolveLayout: resolve, workspaceId: "ws", agentId: "agent" };
     root.render(h(query.QueryClientProvider, { client: cache },
-      h(host.Provider, { value: id }, h(tab === "pill" ? Pill : Screen, props))));
+      h(host.Provider, { value: id }, tab === "hidden"
+        ? h(PluginRpcProvider, { subscribe }, h(Hidden, props)) : h(tab === "pill" ? Pill : Screen, props))));
   };
   window.show("A", "cli-login");
 }
@@ -99,7 +111,8 @@ function mount(sources) {
 export async function verifyExtensions(page) {
   const files = ["shared/cli", "shared/archive", "shared/import", "shared/workflow", "client/cli-task",
     "client/query-keys", "client/web", "client/workspace-tabs-helper", "client/use-live", "client/batch",
-    ...["extensions-screen", "agent-archive-pill", "archive-screen", "import-screen", "cli-login-view",
+    "shared/hidden-subagents",
+    ...["extensions-screen", "agent-archive-pill", "hidden-subagents-pill", "archive-screen", "import-screen", "cli-login-view",
       "cli-update-view", "selection-row"].map(file => "client/" + file + ".tsx")];
   const sources = {};
   for (const path of files) {
@@ -173,4 +186,25 @@ export async function verifyExtensions(page) {
   await page.waitForFunction(() => window.events.some(([key]) => key === "closed"));
   assert.deepEqual(await page.evaluate(() => window.events.filter(([,name]) => name === "archive-agent-safely")
     .map(([, , input]) => [input.relationStamp, input.allowRunning])), [["first", false], ["second", true]]);
+  await show("A", "hidden");
+  await page.waitForFunction(() => window.hidden?.input.hostId === "A");
+  assert.equal(await page.locator("#root").innerText(), "");
+  await page.evaluate(() => window.hidden.push({ items: [{
+    id: "child", title: "测试子任务", status: "running", workspaceId: "ws", provider: "codex",
+    model: "model", pendingPermissionsCount: 1, createdAt: "2026-01-01T00:00:00Z",
+  }] }));
+  const pill = button("隐藏子任务 1 · 1 运行中 · 1 待审批");
+  await pill.click();
+  await button("打开对话").click();
+  await button("打开对话").waitFor({ state: "detached" });
+  assert.deepEqual(await page.evaluate(() => window.events.filter(([key]) => key === "reveal")), [
+    ["reveal", { panelId: "paseo/agent", params: { agentId: "child" } }, { intent: "reveal" }],
+  ]);
+  await pill.click();
+  await button("打开对话").waitFor();
+  await show("B", "hidden");
+  await page.waitForFunction(() => window.hidden.input.hostId === "B");
+  assert.equal(await page.locator("#root").innerText(), "");
+  assert.deepEqual(await page.evaluate(() => window.events.filter(([key]) => key === "released")),
+    [["released", { hostId: "A", agentId: "agent" }]]);
 }

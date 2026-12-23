@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { AgentArchivePill } from "./client/agent-archive-pill";
 import { ExtensionsScreen } from "./client/extensions-screen";
+import { HiddenSubagentsPill } from "./client/hidden-subagents-pill";
 import { ProjectPinnedSidebarView } from "./client/project-pinned-sidebar-view";
 import { SidebarUsageCard } from "./client/sidebar-usage-card";
 import { subagentCreated } from "./shared/workflow";
@@ -38,6 +39,11 @@ export default function contribute(client: PluginClientContext) {
     id: "agent-archive-pill",
     title: "关闭并归档",
     Component: AgentArchivePill,
+  });
+  const removeHiddenPill = client.addComposerPillItem({
+    id: "hidden-subagents-pill",
+    title: "隐藏子任务",
+    Component: HiddenSubagentsPill,
   });
   const removeProjectPinnedView = client.addSidebarView({
     id: "project-pinned-mobile",
@@ -90,6 +96,7 @@ export default function contribute(client: PluginClientContext) {
     opened.clear();
     unsubscribeSubagents();
     removeProjectPinnedView();
+    removeHiddenPill();
     removeArchivePill();
     removeUsageCard();
     removeItem();

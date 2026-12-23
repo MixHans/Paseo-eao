@@ -6,6 +6,7 @@ import * as cli from "../shared/cli.ts";
 import * as sidebar from "../shared/sidebar.ts";
 import * as workflow from "../shared/workflow.ts";
 import * as imports from "../shared/import.ts";
+import * as hidden from "../shared/hidden-subagents.ts";
 import { closeOriginalTab, originalTab, tabSnapshot } from "../client/workspace-tabs-helper.ts";
 import { submitSerial, takeBatchNotice } from "../client/batch.ts";
 import { invalidateUsage, usageGeneration } from "../client/query-keys.ts";
@@ -53,15 +54,17 @@ const calls = {
     { ...target, status: "available", primaryPct: null, label: "Codex", summaryText: "无可用数据" },
   ] }],
 };
-const schemas = Object.values({ ...archive, ...cli, ...sidebar, ...workflow, ...imports }).filter(c => c?.input && c?.output);
-test("manifest, RPC inventory, subscription and v1 identities", () => {
+const inventory = Object.values({ ...archive, ...cli, ...sidebar, ...workflow, ...imports, ...hidden });
+const schemas = inventory.filter(c => c?.input && c?.output);
+test("manifest, RPC inventory, subscriptions and v1 identities", () => {
   const manifest = JSON.parse(readFileSync(new URL("../paseo-plugin.json", import.meta.url)));
   assert.equal(manifest.id, "archive-cleaner");
   assert.equal(manifest.requirements.paseo, ">=0.22.3");
   assert.equal(schemas.length, 24);
   assert.deepEqual(schemas.map(c => c.name).sort(), Object.keys(calls).sort());
   const event = { ...agent, parentAgentId: "p", parentServerId: hostId, title: null };
-  assert.equal(workflow.subagentCreated.name, "subagent-created");
+  assert.deepEqual(inventory.filter(c => c?.input && c?.event).map(c => c.name).sort(),
+    ["hidden-subagents-changed", "subagent-created"]);
   assert.deepEqual(workflow.subagentCreated.event.parse(event), event);
   assert.deepEqual([sidebar.sidebarDeviceSettings.id, sidebar.sidebarHostSettings.id],
     ["mobile-project-pinned-sidebar", "project-pinned-sidebar-order"]);

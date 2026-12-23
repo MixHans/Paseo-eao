@@ -124,10 +124,12 @@ export async function openInFileManager(
     if ((await fallback())?.ok !== true) throw new Error("主机未确认文件管理器已启动。");
     return "rpc";
   }
-  const target = (await editor.listTargets({})).find(item => item.kind === "file-manager");
-  if (!target?.id) throw new Error("桌面端未找到可用的文件管理器。");
+  // Keep the real path for diagnostics even if target discovery fails. The
+  // desktop bridge takes a native path, with no URI encoding or shell quoting.
   const workspacePath = await verifyDirectory();
   if (!workspacePath || workspacePath.trim() !== workspacePath) throw new Error("工作区没有可用的目录。");
+  const target = (await editor.listTargets({})).find(item => item.kind === "file-manager");
+  if (!target?.id) throw new Error("桌面端未找到可用的文件管理器。");
   const desktop = desktopHost();
   const local = (await desktop?.invoke?.("desktop_daemon_status"))?.serverId?.trim();
   if (!local || local !== hostId || desktopEditor(desktopHost()) !== editor) {

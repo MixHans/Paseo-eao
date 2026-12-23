@@ -3,6 +3,7 @@ import { openWorkspaceFolder, setWorkspaceReadState, sidebarHostSettings } from 
 import { registerArchiveDeletion } from "./server/archive-delete";
 import { registerPolicy } from "./server/cleanup-policy";
 import { registerCliTools } from "./server/cli";
+import { registerHiddenSubagents } from "./server/hidden-subagents";
 import { applyWorkspaceReadState, hostPool, withHostClient } from "./server/host-client";
 import { registerImports } from "./server/import";
 import { Lifecycle } from "./server/lifecycle";
@@ -22,6 +23,7 @@ export default function register(server: PluginServerContext) {
   registerArchiveDeletion(server, life.signal, invalidate);
   const cleanupCli = registerCliTools(server);
   const cleanupWorkflow = registerWorkflowTools(server, life, invalidate);
+  registerHiddenSubagents(server, life);
   let closing: Promise<void> | undefined;
   return () => {
     if (!closing) {

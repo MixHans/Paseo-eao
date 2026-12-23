@@ -16,7 +16,7 @@ import {
   activityIndex, composeOrder, orderRows, readStamp, resolveSort,
   sidebarQueries, STATUS, STATUS_ORDER, UNGROUPED_KEY, visibleRows, workspaceClipboardPath,
 } from "./sidebar-model";
-import { openWorkspaceFolder, setWorkspaceReadState } from "../shared/sidebar";
+import { openWorkspaceFolder, sameWorkspaceDirectory, setWorkspaceReadState } from "../shared/sidebar";
 import { PreferencesMenu, SidebarMenu, type Anchor, type MenuItems } from "./sidebar-menu";
 import { SidebarMetaProvider } from "./sidebar-meta";
 import { DragMode, Interaction, UI, useUI, type Hit, type Menu, type SidebarUI, type Target } from "./sidebar-context";
@@ -630,21 +630,29 @@ export function ProjectPinnedSidebarView({ active, navigation, theme, layout }: 
     if (directory.trim() && folderHost === reference.hostId) {
       menuItems.push({ icon: "FolderOpen", label: "在文件管理器中打开", run: () => {
         const { hostId, id } = reference;
+        let path = directory;
         const open = async () => {
           const current = await folderHostId(async () => (await paseo.hosts.list()).self.serverId);
           if (!mounted.current) return;
           if (current !== hostId) throw new Error("文件管理器所在主机已改变。");
           return openInFileManager(hostId, async () => {
             const fresh = await paseo.workspaces.ref(reference).refresh();
-            if (!mounted.current || !fresh || fresh.id !== id || fresh.internal || fresh.archivingAt != null ||
-                fresh.workspaceDirectory !== directory) throw new Error("工作区目录已改变或不可用。");
+            if (!mounted.current || !fresh || fresh.id !== id || fresh.internal || fresh.archivingAt != null) {
+              throw new Error("工作区已不可用。");
+            }
+            if (!sameWorkspaceDirectory(fresh.workspaceDirectory, directory)) {
+              throw new Error(`工作区目录已改变，当前目录「${fresh.workspaceDirectory || "空路径"}」。`);
+            }
+            path = fresh.workspaceDirectory;
             const result = await openFolder({ hostId, validateWorkspaceId: id, expectedDirectory: directory });
-            return mounted.current ? result.verifiedDirectory : undefined;
+            if (!result.verifiedDirectory) throw new Error("主机未返回校验后的目录，请检查客户端与主机插件版本。");
+            path = result.verifiedDirectory;
+            return mounted.current ? path : undefined;
           }, () => openFolder({ hostId, workspaceId: id }));
         };
         void open().then(route => {
           if (route === "rpc") toast.show("已在主机启动文件管理器", { variant: "info" });
-        }).catch(error => toast.show("打开文件夹失败，" + String(error), { variant: "warning" }));
+        }).catch(error => toast.show(`打开文件夹「${path}」失败，${String(error)}`, { variant: "warning" }));
       } });
     }
     menuItems.push(
