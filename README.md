@@ -69,7 +69,7 @@ paseo plugin reload archive-cleaner
 # TypeScript 严格类型检查
 npm.cmd run typecheck
 
-# 运行全量自动化回归测试（124 项）
+# 运行全量自动化回归测试（125 项）
 node --test tests/*.test.mjs
 ```
 

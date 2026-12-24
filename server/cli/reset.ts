@@ -7,6 +7,20 @@ import { withHostClient } from "../host-client";
 import { assertActive, type Lifecycle } from "../lifecycle";
 import { absolutePath, codexHome, loadProviderConfig, paseoHome, providerCommand, runCommand } from "./runtime";
 
+function isDynamicCodexArtifact(name: string) {
+  return /(?:\.sqlite(?:-(?:wal|shm|journal))?|\.lock)$/i.test(name) ||
+    /^(?:auth\.json|models_cache\.json|\.codex-global-state\.json|history\.jsonl|installation_id|tmp|\.tmp|cache|sessions|archived_sessions|thread-writer-locks)$/i.test(name);
+}
+
+function isLockableSqliteOrLock(name: string) {
+  return /(?:\.sqlite(?:-(?:wal|shm|journal))?|\.lock)$/i.test(name);
+}
+
+function isFileBusyError(err: unknown) {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
 function contains(parent: string, child: string) {
   const rest = relative(parent, child);
   return !rest || (rest !== ".." && !rest.startsWith(".." + sep) && !isAbsolute(rest));
@@ -32,7 +46,10 @@ async function protectedRoots(context: PluginHandlerContext, hostId: string, sig
   return withHostClient(context, async client => {
     assertActive(signal);
     const { projects } = await client.listProjects();
-    const roots = new Set(projects.map(p => p.projectRootPath));
+    const roots = new Set<string>();
+    for (const p of projects) {
+      if (p.projectRootPath != null && p.projectRootPath !== "") roots.add(p.projectRootPath);
+    }
     const cursors = new Set<string>();
     let cursor: string | undefined;
     do {
@@ -40,7 +57,11 @@ async function protectedRoots(context: PluginHandlerContext, hostId: string, sig
       const page = await client.fetchWorkspaces({
         filter: { includeBackground: true, includeInternal: true }, page: { limit: 200, cursor },
       });
-      for (const workspace of page.entries) roots.add(workspace.workspaceDirectory);
+      for (const workspace of page.entries) {
+        if (workspace.workspaceDirectory != null && workspace.workspaceDirectory !== "") {
+          roots.add(workspace.workspaceDirectory);
+        }
+      }
       cursor = page.pageInfo.nextCursor ?? undefined;
       if (typeof page.pageInfo.hasMore !== "boolean" || (page.pageInfo.hasMore && !cursor) ||
           (cursor && cursors.has(cursor))) throw new Error("工作区分页不完整，拒绝重置。");
@@ -146,7 +167,7 @@ export class CodexReset {
     const command = await providerCommand(commandPath, ["logout"], env);
     const verified = await verifyCodexHome(codexHome(env), await protectedRoots(context, hostId, life.signal));
     if (path !== verified.path || identity !== verified.identity || grant.expires <= Date.now() ||
-        [...verified.children].some(([name, id]) => grant.children.get(name) !== id)) {
+        [...verified.children].some(([name, id]) => !isDynamicCodexArtifact(name) && grant.children.get(name) !== id)) {
       throw new Error("确认已过期或目录已变化，请重新预检。");
     }
     assertActive(life.signal);
@@ -158,30 +179,54 @@ export class CodexReset {
     }
     let failed = 0;
     let removed = 0;
+    const lockedFiles: string[] = [];
+    const failedNames: string[] = [];
     try {
       const latest = await loadProviderConfig("codex");
       if (codexHome(latest.env) !== path) throw new Error("目录已变化。");
       await checkProtected(path, await protectedRoots(context, hostId, life.signal));
       if ((await verifyDirectory(path)).identity !== identity) throw new Error("目录已变化。");
-      for (const name of await readdir(path)) {
+      const names = (await readdir(path)).sort((a, b) => {
+        const score = (n: string) => /^(?:auth\.json|installation_id|\.codex-global-state\.json)$/i.test(n) ? 0 : 1;
+        return score(a) - score(b);
+      });
+      for (const name of names) {
         if (name.toLowerCase() === "config.toml") continue;
         if (life.disposed || (await verifyDirectory(path)).identity !== identity) throw new Error("目录已变化。");
         const child = join(path, name);
         try {
           const info = await lstat(child, { bigint: true });
           const id = [info.dev, info.ino, info.birthtimeNs].join(":");
-          if (verified.children.get(name) !== id || info.isSymbolicLink() || relative(child, await realpath(child))) {
+          const knownOrDynamic = verified.children.get(name) === id || isDynamicCodexArtifact(name);
+          if (!knownOrDynamic || info.isSymbolicLink() || relative(child, await realpath(child))) {
             throw new Error("拒绝删除链接或身份已变化的条目。");
           }
           assertActive(life.signal);
           await rm(child, { recursive: info.isDirectory(), force: false });
           removed++;
-        } catch { failed++; }
+        } catch (err) {
+          if (isLockableSqliteOrLock(name) && isFileBusyError(err)) {
+            lockedFiles.push(name);
+          } else {
+            failed++;
+            failedNames.push(name);
+          }
+        }
       }
     } catch {
       return { ok: false, output: summary + "已清理 " + removed + " 项。", error: "目录或主机验证失败，已停止清理。" };
     }
-    const error = [!signedOut && summary, failed && (failed + " 项清理失败，请检查文件占用、新增或替换的条目、链接与权限。")].filter(Boolean).join(" ");
-    return { ok: signedOut && !failed, output: summary + "已清理 " + removed + " 项，保留根 config.toml。", error: error || undefined };
+    const lockedNote = lockedFiles.length
+      ? `（${lockedFiles.length} 个数据库/锁文件正被运行中的 Codex 占用已跳过：${lockedFiles.slice(0, 4).join("、")}${lockedFiles.length > 4 ? " 等" : ""}）`
+      : "";
+    const error = [
+      !signedOut && summary,
+      failed && `${failed} 项清理失败（${failedNames.slice(0, 4).join("、")}），请检查文件占用、新增或替换的条目、链接与权限。`,
+    ].filter(Boolean).join(" ");
+    return {
+      ok: signedOut && !failed,
+      output: `${summary}已清理 ${removed} 项，保留根 config.toml。${lockedNote}`,
+      error: error || undefined,
+    };
   }
 }

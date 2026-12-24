@@ -745,3 +745,50 @@ test("Codex reset rejects incomplete or repeated workspace cursors, ambiguous cu
   assert.deepEqual((await readdir(home)).sort(), ["config.toml", "unconfirmed.txt"]);
   await life.dispose();
 });
+
+test("Codex reset tolerates dynamic sqlite/lock churn, null internal workspace dirs and reports busy sqlite files", async t => {
+  const base = await sample(t);
+  const { load, deps, env } = harness(base);
+  const home = env.CODEX_HOME;
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, "config.toml"), "retain");
+  await writeFile(join(home, "auth.json"), '{"tokens":{"access_token":"sample"}}');
+  await writeFile(join(home, "logs_2.sqlite"), "busy-db");
+  deps["../host-client"] = { withHostClient: async (_, fn) => fn({
+    listProjects: async () => ({ projects: [{ projectRootPath: null }] }),
+    fetchWorkspaces: async () => ({
+      entries: [{ workspaceDirectory: null }, { workspaceDirectory: "" }],
+      pageInfo: { hasMore: false, nextCursor: null },
+    }),
+  }) };
+  deps["./runtime"] = {
+    ...load("./cli/runtime"),
+    providerCommand: async () => ({ executable: "codex-test", args: ["logout"] }),
+    runCommand: async () => {
+      await writeFile(join(home, "auth.json.lock"), "");
+      return { code: 0 };
+    },
+  };
+  const fsPromises = await import("node:fs/promises");
+  deps["node:fs/promises"] = {
+    ...fsPromises,
+    rm: async (targetPath, options) => {
+      if (String(targetPath).endsWith("logs_2.sqlite")) {
+        const err = new Error("EBUSY");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return fsPromises.rm(targetPath, options);
+    },
+  };
+  const life = new (load("./lifecycle").Lifecycle)();
+  const reset = new (load("./cli/reset").CodexReset)();
+  const grant = reset.consume(await reset.prepare({}, "self", life.signal));
+  // Simulate live sqlite-wal churn between prepare and confirm.
+  await writeFile(join(home, "logs_2.sqlite-wal"), "wal");
+  const result = await reset.perform({}, grant, life);
+  assert.equal(result.ok, true);
+  assert.match(result.output, /已跳过.*logs_2\.sqlite/);
+  assert.deepEqual((await readdir(home)).sort(), ["config.toml", "logs_2.sqlite"]);
+  await life.dispose();
+});
