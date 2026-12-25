@@ -106,11 +106,11 @@ async function checkDedicated(path: string) {
       throw new Error("Codex 目录包含链接或特殊文件，拒绝重置。");
     }
     children.set(entry.name, [info.dev, info.ino, info.birthtimeNs].join(":"));
-    if (entry.isDirectory() && /^(sessions|archived_sessions)$/i.test(entry.name)) marker = true;
+    if (entry.isDirectory() && /^(?:sessions|archived_sessions|\.sandbox|thread-writer-locks)$/i.test(entry.name)) marker = true;
     if (!entry.isFile()) continue;
     if (/^config\.toml$/i.test(entry.name)) config = true;
-    if (/^(?:state_\d+\.sqlite|\.codex-global-state\.json)$/i.test(entry.name)) strongMarker = true;
-    if (/^(?:history\.jsonl|installation_id)$/i.test(entry.name)) marker = true;
+    if (/^(?:(?:state|logs|goals|memories|queue|thread_history|turn_metadata)_\d+\.sqlite|\.codex-global-state\.json)$/i.test(entry.name)) strongMarker = true;
+    if (/^(?:history\.jsonl|installation_id|models_cache\.json|\.sqlite-maintenance\.lock|auth\.json\.lock|auth\.lock)$/i.test(entry.name)) marker = true;
     if (/^auth\.json$/i.test(entry.name)) {
       const file = join(path, entry.name);
       if (!info.isFile() || info.nlink !== 1n || info.size > 1024n * 1024n) throw new Error("无法安全验证 Codex 凭据。");
@@ -120,7 +120,7 @@ async function checkDedicated(path: string) {
       } catch { throw new Error("Codex 凭据文件无法验证。"); }
     }
   }
-  if (named ? !marker && !strongMarker : !config || !strongMarker) {
+  if (named ? !marker && !strongMarker && !config : !config || !strongMarker) {
     throw new Error("未能核实 Codex 专用目录归属，拒绝重置。");
   }
   return children;

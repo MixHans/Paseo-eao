@@ -790,5 +790,8 @@ test("Codex reset tolerates dynamic sqlite/lock churn, null internal workspace d
   assert.equal(result.ok, true);
   assert.match(result.output, /已跳过.*logs_2\.sqlite/);
   assert.deepEqual((await readdir(home)).sort(), ["config.toml", "logs_2.sqlite"]);
+  // A follow-up residual cleanup when only config.toml + logs_2.sqlite remain must still pass preflight.
+  const followUp = await reset.prepare({}, "self", life.signal);
+  assert.equal(followUp.codexHome, home);
   await life.dispose();
 });
